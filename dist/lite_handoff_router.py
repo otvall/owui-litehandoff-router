@@ -362,6 +362,7 @@ def validate_skill_catalog(messages, expected):
         return
     if len(found) != 2 or found[1][0] != found[0][0] + 1 or [message for _, message in found] != expected:
         raise ValueError('Destination inlet changed protected Skill catalog')
+    return found[0][0]
 
 # Source: capabilities
 """Native Tools and authenticated MCP sessions owned by one request."""
@@ -1035,14 +1036,15 @@ class ToolResultWindow:
                 for child, child_origin in enumerate(nested_origins[r]):
                     self.entries.append((child_origin, ordinal, child))
 
-    def apply(self, messages):
+    def apply(self, messages, *, catalog_index=None):
         if self.limit is None:
             return
-        pairs = completed_pairs(messages)
-        keys = [call_key(messages[i]['tool_calls'][n]) for i, n, _ in pairs]
+        all_pairs = completed_pairs(messages)
         call_count = sum((len(m.get('tool_calls') or []) for m in messages if m.get('role') == 'assistant'))
         result_count = sum((m.get('role') == 'tool' for m in messages))
-        if keys != self.native_keys or call_count != len(pairs) or result_count != len(pairs):
+        pairs = [pair for pair in all_pairs if pair[0] != catalog_index]
+        keys = [call_key(messages[i]['tool_calls'][n]) for i, n, _ in pairs]
+        if keys != self.native_keys or call_count != len(all_pairs) or result_count != len(all_pairs):
             raise ValueError('Destination inlet changed Tool history structure under the result limit')
         packets = {}
         for ordinal, expected in self.packets.items():
@@ -2725,12 +2727,13 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     index = last_user(history)
     if target:
         state['agent_history_question'] = deepcopy(history[index]) if index >= 0 else None
+    if index >= 0:
+        history[index + 1:index + 1] = deepcopy(catalog_context)
     if packet:
         history.insert(index if index >= 0 else len(history), packet)
+    if index < 0:
+        history.extend(deepcopy(catalog_context))
     draft['messages'][:] = systems + history
-    draft['messages'].extend(deepcopy(catalog_context))
-    if window is not None and catalog_context:
-        window.capture(catalog_context, {})
     collisions = {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}.intersection(tools)
     if collisions:
         raise ValueError('Reserved Tool collision: ' + ', '.join(sorted(collisions)))
@@ -2760,7 +2763,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             request.state.metadata = previous_metadata
     if not isinstance(draft, dict) or not isinstance(draft.get('messages'), list):
         raise ValueError('Destination inlet returned an invalid request')
-    validate_skill_catalog(draft['messages'], catalog_context)
+    catalog_index = validate_skill_catalog(draft['messages'], catalog_context)
     if any(((call.get('function') or {}).get('name') == CONVERSATION_HISTORY_TOOL for message in draft['messages'] for call in message.get('tool_calls') or ())):
         raise ValueError('Destination inlet added reserved conversation history')
     if state.get('native_context') != native_snapshot or state.get('native_context_allowed') != native_allowed_snapshot:
@@ -2798,11 +2801,15 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             unchanged += 1
         state['shared_summary_unchanged_turns'] = unchanged
     if window is not None:
-        window.apply(draft['messages'])
+        window.apply(draft['messages'], catalog_index=catalog_index)
         state['hidden_tool_result_count'] = window.hidden_count
     if summary_model_id(state):
         state['shared_summary_protected'] = [result for _, result in native_pairs(draft['messages'], state)]
     compose_system(draft['messages'], primary_systems)
+    if catalog_index is not None:
+        question = last_user(draft['messages'])
+        if question >= 0 and draft['messages'][question + 1:question + 3] != catalog_context:
+            raise ValueError('Destination inlet moved protected Skill catalog away from the current question')
     for name, tool in list(tools.items()):
         if not isinstance(tool, dict) or (tool.get('spec') or {}).get('name') != name:
             raise ValueError('Tool schema name does not match its registry key: ' + name)

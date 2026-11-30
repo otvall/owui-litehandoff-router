@@ -259,13 +259,14 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     index = last_user(history)
     if target:
         state["agent_history_question"] = deepcopy(history[index]) if index >= 0 else None
+    if index >= 0:
+        history[index + 1:index + 1] = deepcopy(catalog_context)
     if packet:
         # Preserve the actual current user message as the last question.
         history.insert(index if index >= 0 else len(history), packet)
+    if index < 0:
+        history.extend(deepcopy(catalog_context))
     draft["messages"][:] = systems + history
-    draft["messages"].extend(deepcopy(catalog_context))
-    if window is not None and catalog_context:
-        window.capture(catalog_context, {})
     collisions = {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}.intersection(tools)
     if collisions:
         raise ValueError("Reserved Tool collision: " + ", ".join(sorted(collisions)))
@@ -296,7 +297,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             request.state.metadata = previous_metadata
     if not isinstance(draft, dict) or not isinstance(draft.get("messages"), list):
         raise ValueError("Destination inlet returned an invalid request")
-    validate_skill_catalog(draft["messages"], catalog_context)
+    catalog_index = validate_skill_catalog(draft["messages"], catalog_context)
     if any((call.get("function") or {}).get("name") == CONVERSATION_HISTORY_TOOL
            for message in draft["messages"] for call in message.get("tool_calls") or ()):
         raise ValueError("Destination inlet added reserved conversation history")
@@ -342,11 +343,15 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             unchanged += 1
         state["shared_summary_unchanged_turns"] = unchanged
     if window is not None:
-        window.apply(draft["messages"])
+        window.apply(draft["messages"], catalog_index=catalog_index)
         state["hidden_tool_result_count"] = window.hidden_count
     if summary_model_id(state):
         state["shared_summary_protected"] = [result for _, result in native_pairs(draft["messages"], state)]
     compose_system(draft["messages"], primary_systems)
+    if catalog_index is not None:
+        question = last_user(draft["messages"])
+        if question >= 0 and draft["messages"][question + 1:question + 3] != catalog_context:
+            raise ValueError("Destination inlet moved protected Skill catalog away from the current question")
     for name, tool in list(tools.items()):
         if not isinstance(tool, dict) or (tool.get("spec") or {}).get("name") != name:
             raise ValueError("Tool schema name does not match its registry key: " + name)

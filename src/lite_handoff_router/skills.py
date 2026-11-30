@@ -185,3 +185,4 @@ def validate_skill_catalog(messages, expected):
     if (len(found) != 2 or found[1][0] != found[0][0] + 1
             or [message for _, message in found] != expected):
         raise ValueError("Destination inlet changed protected Skill catalog")
+    return found[0][0]

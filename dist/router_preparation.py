@@ -992,6 +992,7 @@ def validate_skill_catalog(messages, expected):
         return
     if len(found) != 2 or found[1][0] != found[0][0] + 1 or [message for _, message in found] != expected:
         raise ValueError('Destination inlet changed protected Skill catalog')
+    return found[0][0]
 
 # Source: tool_history
 """A request-local result window, applied after destination filters."""
@@ -1035,14 +1036,15 @@ class ToolResultWindow:
                 for child, child_origin in enumerate(nested_origins[r]):
                     self.entries.append((child_origin, ordinal, child))
 
-    def apply(self, messages):
+    def apply(self, messages, *, catalog_index=None):
         if self.limit is None:
             return
-        pairs = completed_pairs(messages)
-        keys = [call_key(messages[i]['tool_calls'][n]) for i, n, _ in pairs]
+        all_pairs = completed_pairs(messages)
         call_count = sum((len(m.get('tool_calls') or []) for m in messages if m.get('role') == 'assistant'))
         result_count = sum((m.get('role') == 'tool' for m in messages))
-        if keys != self.native_keys or call_count != len(pairs) or result_count != len(pairs):
+        pairs = [pair for pair in all_pairs if pair[0] != catalog_index]
+        keys = [call_key(messages[i]['tool_calls'][n]) for i, n, _ in pairs]
+        if keys != self.native_keys or call_count != len(all_pairs) or result_count != len(all_pairs):
             raise ValueError('Destination inlet changed Tool history structure under the result limit')
         packets = {}
         for ordinal, expected in self.packets.items():

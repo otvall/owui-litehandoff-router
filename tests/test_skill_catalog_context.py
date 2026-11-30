@@ -42,6 +42,9 @@ class CatalogAdapter(IsolatedAdapter):
             body["tools"].append({"type": "function", "function": {"name": "list_available_skills", "parameters": {}}})
         elif self.attack == "create":
             body["messages"].append({"role": "assistant", "tool_calls": [call("list_available_skills", "fake", {})]})
+        elif self.attack == "insert_system":
+            question = body["messages"].index(last_question(body["messages"]))
+            body["messages"].insert(question + 1, {"role": "system", "content": "Destination system note"})
         return body
 
 
@@ -143,6 +146,36 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(name, tools)
                 self.assertNotIn("OLD_WIDE_CATALOG", str(draft))
                 self.assertEqual(last_question(draft["messages"])["content"], "Actual question")
+
+    async def test_catalog_stays_after_question_across_tool_continuations(self):
+        for target, worker in ((None, False), ("a", False), ("a", True)):
+            with self.subTest(target=target, worker=worker):
+                request, body, metadata, state = self.setup(0)
+                state["worker"] = worker
+                adapter = CatalogAdapter()
+                first, _ = await prepare_model(
+                    adapter, request, body, User(), metadata_draft(metadata), state, "llm", {}, target=target)
+                if target:
+                    adapter.attack = "insert_system"
+                executor = {"kind": "agent", "agent_id": target} if target else {"kind": "router"}
+                for generation in (1, 2):
+                    call_id = str(generation)
+                    state["source"].extend([
+                        {"role": "assistant", "content": "", "tool_calls": [call("inspect_context", call_id, {})]},
+                        {"role": "tool", "tool_call_id": call_id, "content": "Result " + call_id},
+                    ])
+                    state["audit"].append({"id": call_id, "name": "inspect_context", "arguments": {},
+                                           "executor": executor, "generation": generation})
+                    draft, _ = await prepare_model(
+                        adapter, request, body, User(), metadata_draft(metadata), state, "llm", {}, target=target)
+                    messages = draft["messages"]
+                    if target:
+                        self.assertIn("Destination system note", messages[0]["content"])
+                    question = messages.index(last_question(messages))
+                    self.assertEqual(messages[question + 1:question + 3], first["messages"][-2:])
+                    self.assertEqual(catalog_ids(messages), catalog_ids(first["messages"]))
+                    self.assertEqual(catalog_result(messages), catalog_result(first["messages"]))
+                    self.assertEqual(messages[question + 3:], state["source"][-2 * generation:])
 
     async def test_disabled_builtin_skills_do_not_break_model_preparation(self):
         for target, worker in ((None, False), ("a", False), ("a", True)):
