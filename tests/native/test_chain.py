@@ -215,8 +215,8 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("router_only", payload)
             self.assertTrue(payload["agent_only"])
         self.assertIn("AGENT_PROMPT_UPDATED", str(seen[-1]["messages"]))
-        self.assertNotIn("Image file read successfully", str(seen[-1]["messages"]))
-        self.assertIn("hidden by history limit", str(seen[-1]["messages"]))
+        self.assertIn("Image file read successfully", str(seen[-1]["messages"]))
+        self.assertNotIn("hidden by history limit", str(seen[-1]["messages"]))
         self.assertIn("TOOL_RESULT_42:" + user.id, str(seen[-1]["messages"]))
         for payload in seen[:2]:
             self.assertEqual(sum(m["role"] == "system" for m in payload["messages"]), 1)

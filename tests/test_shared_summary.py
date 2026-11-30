@@ -432,8 +432,11 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
             {"role": "tool", "tool_call_id": "lookup-r", "content": "ROUTER_FACT " + "a" * 2000 + " ROUTER_TAIL"},
         ]
         current = {"role": "user", "content": "Continue"}
-        source = [*history, current]
-        for limit in (None, 0, 1):
+        continuation = [current, {"role": "assistant", "tool_calls": [
+            {"id": "live", "type": "function", "function": {"name": "common_lookup", "arguments": "{}"}},
+        ]}, {"role": "tool", "tool_call_id": "live", "content": "LIVE_RESULT"}]
+        source = [*history, *continuation]
+        for limit in (None, 0, 1, 2):
             with self.subTest(limit=limit):
                 state = {"source": source, "user_boundary": len(history), "audit": [],
                          "context_policy": ContextPolicy(shared_summary_model_id="summary",
@@ -456,14 +459,15 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 self.assertNotIn("PRIVATE_ROUTING_PROFILE", str(result))
                 self.assertNotIn("private-route.md", str(result))
                 self.assertNotIn("ROUTER_TAIL", str(result))
-                if limit is None:
+                self.assertNotIn("LIVE_RESULT", str(result))
+                if limit in (None, 2):
                     self.assertIn("ROUTER_FACT", router_call["result"])
                     self.assertTrue(router_call["result_truncated"])
                 else:
                     self.assertIn("hidden by history limit", router_call["result"])
                     self.assertNotIn("ROUTER_FACT", str(result))
                 self.assertEqual(state["source"], source)
-                self.assertEqual(view["messages"][-1], current)
+                self.assertEqual(view["messages"][-len(continuation):], continuation)
 
     async def test_incompatible_prefix_uses_shorter_checkpoint_and_preserves_fresh_results(self):
         first = turn("a", "FIRST")

@@ -46,7 +46,7 @@ class HistoricalContextTest(unittest.TestCase):
                 self.assertEqual(view[-1], source[-1])
                 self.assertEqual(state["source"], original)
 
-    def test_new_work_evicts_old_nested_results_without_counting_handoff(self):
+    def test_new_work_evicts_old_nested_results_only_after_next_user_message(self):
         source = turn("a", "A_HTML") + turn("b", "B_HTML") + [{"role": "user", "content": "Current"}]
         state = {"source": source, "user_boundary": 12, "audit": []}
         for count in (0, 1, 2):
@@ -58,9 +58,20 @@ class HistoricalContextTest(unittest.TestCase):
             window = ToolResultWindow(2)
             view = router_projection(state, {"lookup"}, set(), window=window)
             window.apply(view)
-            self.assertEqual("A_HTML" in str(view), count == 0)
-            self.assertEqual("B_HTML" in str(view), count < 2)
+            self.assertIn("A_HTML", str(view))
+            self.assertIn("B_HTML", str(view))
+            for index in range(1, count + 1):
+                self.assertIn("CURRENT_" + str(index), str(view))
             self.assertEqual(len(packets(view)), 2)
+        source.extend([{"role": "assistant", "content": "done"}, {"role": "user", "content": "Next"}])
+        state["user_boundary"] = len(source) - 1
+        window = ToolResultWindow(2)
+        view = router_projection(state, {"lookup"}, set(), window=window)
+        window.apply(view)
+        for result in ("A_HTML", "B_HTML"):
+            self.assertNotIn(result, str(view))
+        for result in ("CURRENT_1", "CURRENT_2"):
+            self.assertIn(result, str(view))
 
     def test_no_tool_handoff_unknown_work_and_router_calls_remain_distinct(self):
         source = turn("a", "unused")

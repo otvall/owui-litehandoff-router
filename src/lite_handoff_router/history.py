@@ -253,7 +253,7 @@ def router_projection(state, tool_names, skill_ids, *, window=None, routing_path
                                           "content": json.dumps(value, ensure_ascii=False)}
     output = project_native_results(output, state)
     if window is not None:
-        window.capture(output, ordinary_origins(state, selected, positions),
+        window.capture(output, historical_origins(state, selected, positions, boundary),
                        {positions[i]: origins for i, origins in nested_origins.items()})
     return output
 
@@ -497,13 +497,13 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
         messages, selected, images=image_indices, positions=positions, assistant_content=assistant_content,
         historical_turns=historical_turns), state)
     if window is not None:
-        window.capture(output, ordinary_origins(state, selected, positions))
+        window.capture(output, historical_origins(state, selected, positions, boundary))
     return output
 
 
-def ordinary_origins(state, selected, positions):
+def historical_origins(state, selected, positions, boundary):
     return {positions[e.result_index]: (e.batch, e.call_index) for e in selected
-            if ordinary_exchange(state, e)}
+            if e.result_index < boundary and ordinary_exchange(state, e)}
 
 
 def ordinary_exchange(state, exchange):

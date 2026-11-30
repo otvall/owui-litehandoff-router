@@ -52,31 +52,34 @@ class ToolHistoryTest(unittest.TestCase):
                     ]}]})
         self.assertEqual(state, original)
 
-    def test_router_shares_one_window_between_handoff_and_current(self):
+    def test_router_window_counts_only_history_during_continuation(self):
         source = turn("a", "OLD_HTML") + [{"role": "user", "content": "current"},
             {"role": "assistant", "tool_calls": [call("lookup", "current", {"q": "new"})]},
             {"role": "tool", "tool_call_id": "current", "content": "NEW_HTML"}]
         state = {"source": source, "user_boundary": 6, "audit": [
             {"id": "current", "name": "lookup", "arguments": {"q": "new"},
              "executor": {"kind": "router"}, "generation": 1}]}
-        messages = projected(state, 1)
-        self.assertNotIn("OLD_HTML", str(messages))
-        self.assertIn("NEW_HTML", str(messages))
-        reference = next(m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "d")
-        packet = json.loads(reference["content"])
-        records = packet["tool_results"]
-        self.assertEqual(records[-1]["arguments"], {"q": "same"})
-        self.assertEqual(packet["agent_id"], "a")
-        self.assertIn("hidden by history limit", records[-1]["result"])
+        for limit in (0, 1):
+            with self.subTest(limit=limit):
+                messages = projected(state, limit)
+                self.assertEqual(messages[-1], source[-1])
+                reference = next(m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "d")
+                packet = json.loads(reference["content"])
+                record = packet["tool_results"][-1]
+                self.assertEqual(record["arguments"], {"q": "same"})
+                self.assertEqual(packet["agent_id"], "a")
+                if limit:
+                    self.assertEqual(record["result"], "OLD_HTML")
+                else:
+                    self.assertIn("hidden by history limit", record["result"])
 
     def test_batch_order_not_completion_order_and_no_duplicate_payloads(self):
-        source = [{"role": "user", "content": "current"},
+        source = [{"role": "user", "content": "past"},
                   {"role": "assistant", "tool_calls": [call("lookup", str(i), {}) for i in range(4)]}]
         source += [{"role": "tool", "tool_call_id": str(i), "content": "HTML_" + str(i),
                     "files": [{"body": "HTML_" + str(i)}], "output": "HTML_" + str(i)} for i in (3, 2, 1, 0)]
-        state = {"source": source, "user_boundary": 0, "audit": [
-            {"id": str(i), "name": "lookup", "arguments": {}, "executor": {"kind": "router"}, "generation": 1}
-            for i in range(4)]}
+        source += [{"role": "assistant", "content": "done"}, {"role": "user", "content": "current"}]
+        state = {"source": source, "user_boundary": len(source) - 1, "audit": []}
         messages = projected(state, 2)
         for index in range(4):
             self.assertEqual("HTML_" + str(index) in str(messages), index >= 2)
@@ -93,10 +96,11 @@ class ToolHistoryTest(unittest.TestCase):
         text = str(projected(state, 1, "a"))
         self.assertIn("CURRENT_SKILL", text)
         self.assertIn("NEW_HTML", text)
-        self.assertNotIn("OLD_HTML", text)
+        self.assertIn("OLD_HTML", text)
 
     def test_known_error_status_and_arguments_survive_hiding(self):
-        state = {"source": turn("a", '{"error":"PRIVATE_ERROR"}'), "user_boundary": 0, "audit": []}
+        source = turn("a", '{"error":"PRIVATE_ERROR"}') + [{"role": "user", "content": "current"}]
+        state = {"source": source, "user_boundary": len(source) - 1, "audit": []}
         messages = projected(state, 0, "a")
         self.assertNotIn("PRIVATE_ERROR", str(messages))
         self.assertIn("status=error", str(messages))

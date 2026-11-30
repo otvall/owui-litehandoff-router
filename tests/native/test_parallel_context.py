@@ -339,8 +339,8 @@ class Tools:
                 names = {t["function"]["name"] for t in payload["tools"]}
                 self.assertFalse(names & {"lite_delegate", "lite_parallel", "delegate_task"})
             self.assertIn("WORKER_SKILL_INSTRUCTIONS", str(seen[1]["messages"]))
-            self.assertNotIn("WORKER_LOOKUP_RESULT", str(seen[2]["messages"]))
-            self.assertIn("hidden by history limit", str(seen[2]["messages"]))
+            self.assertIn("WORKER_LOOKUP_RESULT", str(seen[2]["messages"]))
+            self.assertNotIn("hidden by history limit", str(seen[2]["messages"]))
             self.assertIn("WORKER_LOOKUP_RESULT", str(worker["source"]))
             tool = child.scope["lite_handoff_metadata"]["tools"]["worker_lookup"]
             refreshed = await get_updated_tool_function(tool["callable"], {

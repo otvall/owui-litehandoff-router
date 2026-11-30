@@ -102,7 +102,8 @@ def shared_tool_activity(state, exchanges, boundary):
     """Use the Router window and shared provenance for completed tool exchanges."""
     messages = state["source"]
     ordinary = [exchange for exchange in exchanges
-                if exchange_name(messages, exchange) not in SUMMARY_SYNTHETIC_TOOLS
+                if exchange.result_index < boundary
+                and exchange_name(messages, exchange) not in SUMMARY_SYNTHETIC_TOOLS
                 and ordinary_exchange(state, exchange)]
     limit = state["context_policy"].get("tool_result_history_limit")
     hidden = set()
@@ -114,7 +115,7 @@ def shared_tool_activity(state, exchanges, boundary):
     for exchange in ordinary:
         index, turn = exchange.result_index, exchange.turn
         name = exchange_name(messages, exchange)
-        if index >= boundary or name in SUMMARY_RESTRICTED_TOOLS:
+        if name in SUMMARY_RESTRICTED_TOOLS:
             continue
         count = counts.get(turn, 0)
         if count >= SUMMARY_TOOL_RECORD_LIMIT:
