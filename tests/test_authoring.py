@@ -30,7 +30,7 @@ class AuthoringBuildTest(unittest.TestCase):
                 self.assertEqual(content, (ROOT / "dist" / name).read_bytes())
             tool = destination / "routing_skill_authoring.py"
             subprocess.run([sys.executable, "-I", "-c", "import runpy; d=runpy.run_path(" + repr(str(tool)) +
-                            "); assert d['Tools'](); assert d['authoring_template']().startswith('---')"],
+                            "); assert d['Tools'](); assert d['authoring_template']().startswith('# {{AGENT_NAME}}')"],
                            cwd=directory, capture_output=True, check=True)
             loaded = runpy.run_path(str(tool))
             self.assertEqual(loaded["render"](fields(), loaded["authoring_template"]()), render(fields(), TEMPLATE))

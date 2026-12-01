@@ -105,16 +105,14 @@ python3 tools/build_review_skill.py
 
 ## Шаблон и связь с агентом
 
-Готовый [шаблон routing Skill](templates/routing-skill/SKILL.md) содержит
-YAML-поля `name` и `description` самого Skill, специализацию агента,
-условия выбора и ожидаемый результат. В `{{SKILL_NAME}}`
-укажите имя routing Skill, а в `{{ROUTING_DESCRIPTION}}` — конкретные условия
-его применения. Замените все `{{...}}`, согласуйте имя/описание с карточкой
-Skill OWUI и свяжите его фактический
-ID с моделью через `AGENTS`. Полная инструкция и примеры базовых Skills/Tools
-Router — в [руководстве по конфигурации](router-configuration.md).
+Заполните [шаблон routing-профиля](templates/routing-skill/SKILL.md) и сохраните
+его как Markdown в `profiles/`. В `agents.json` укажите под Model ID путь к
+этому файлу и краткое `description` для каталога Router. Для отдельного
+Workspace Skill добавьте YAML с `name` и `description` в начало `SKILL.md` и
+свяжите фактический ID Skill с моделью через `AGENTS`.
+[Руководство по конфигурации](router-configuration.md)
 
-Пример метаданных созданного routing Skill:
+Пример метаданных отдельного routing Skill:
 
 ```yaml
 ---

@@ -365,6 +365,8 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
             self.profile(), skill_id, original.version_id, __user__=author))
         self.assertEqual((await Skills.get_skill_by_id(skill_id)).version_id, original.version_id)
         self.assertEqual(preview["path"], own_path)
+        draft = json.loads(await self.tools.render_routing_skill(self.profile(), __user__=author, shared=True))
+        self.assertEqual(draft["content"], preview["content"])
         self.assertIn("+", preview["profile_diff"])
         self.assertNotIn("Other route", preview["registry_diff"])
         saved = json.loads(await self.tools.save_shared_routing_profile(
@@ -382,7 +384,8 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(files["notes.md"], "Unrelated notes")
         self.assertEqual(files[unrelated["path"]], "Other profile")
         self.assertIn(self.profile()["expected_result"], files[own_path])
-        self.assertIn(f'name: "route-{self.model_id}-2"', files[own_path])
+        self.assertTrue(files[own_path].startswith("# "))
+        self.assertNotIn(self.profile()["routing_description"], files[own_path])
         self.assertEqual(json.loads(files["agents.json"]), {
             "other": unrelated,
             self.model_id: {"path": own_path, "description": self.profile()["routing_description"]},
@@ -401,6 +404,12 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
             {**self.profile(), "routing_description": "Updated description", "skill_name": "new-name"},
             skill_id, row.version_id, __user__=author, __request__=self.request))
         self.assertEqual(updated["path"], own_path)
+        self.assertEqual(updated["name"], Path(own_path).stem)
+        revised = await Skills.get_skill_by_id(skill_id)
+        revised_files = {file["path"]: file["content"] for file in revised.data["files"]}
+        self.assertTrue(revised_files[own_path].startswith("# "))
+        self.assertEqual(json.loads(revised_files["agents.json"])[self.model_id]["description"],
+                         "Updated description")
         self.assertTrue(await AccessGrants.has_access(
             resource_type="skill", resource_id=skill_id, user_id=self.reader.id, permission="write"))
 

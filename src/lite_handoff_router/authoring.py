@@ -3,7 +3,7 @@
 import asyncio
 from difflib import unified_diff
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .routing_skill_renderer import matching_routing_name, render, routing_name_candidates
 from .routing_profiles import ROUTING_INDEX, routing_entries, routing_file_map, routing_index, routing_profile_path
@@ -55,19 +55,13 @@ def authoring_json(value):
 
 
 def shared_routing_name(model_id, suggested_name, files, index, current_path):
-    from open_webui.utils.skill_files import frontmatter
-
+    if current_path is not None:
+        return PurePosixPath(current_path).stem
     paths = {entry["path"] for agent_id, entry in index.items()
              if agent_id != model_id and isinstance(entry, dict) and isinstance(entry.get("path"), str)}
-    occupied = {path for path in files if path != current_path} | paths
-    names = [frontmatter(files[path]["content"]).get("name") for path in paths & files.keys()
-             if not files[path].get("encoding")]
-    previous = frontmatter(files.get(current_path, {}).get("content", "")).get("name")
-    if (matching_routing_name(model_id, suggested_name, previous) and previous not in names
-            and "profiles/" + previous + ".md" not in occupied):
-        return previous
+    occupied = files.keys() | paths
     return next(candidate for candidate in routing_name_candidates(model_id, suggested_name)
-                if candidate not in names and "profiles/" + candidate + ".md" not in occupied)
+                if "profiles/" + candidate + ".md" not in occupied)
 
 
 async def writable_routing_index(skill_id, user):
@@ -155,7 +149,7 @@ async def prepare_shared_routing_change(fields, skill_id, expected_version_id, u
     current_path = routing_profile_path(existing["path"]) if existing is not None else None
     name = shared_routing_name(model.id, fields["skill_name"].strip(), files, index, current_path)
     path = current_path or "profiles/" + name + ".md"
-    content = render(fields, authoring_template(), resolved_name=name)
+    content = render(fields, authoring_template(), shared=True)
     if (existing is None and path in files or any(
         agent != model.id and isinstance(entry, dict) and entry.get("path") == path
         for agent, entry in index.items()
@@ -484,21 +478,23 @@ class Tools:
                                "is_active": skill.is_active, "version_id": skill.version_id,
                                **authoring_page(skill.content, offset, max_chars)})
 
-    async def render_routing_skill(self, fields: dict, __user__: dict = None) -> str:
-        """Validate agreed profile fields and render a routing SKILL.md; does not save it.
+    async def render_routing_skill(self, fields: dict, __user__: dict = None, shared: bool = False) -> str:
+        """Validate agreed fields and render a routing profile without saving it.
 
         :param fields: Object with skill_name, routing_description, agent_name, agent_model_id, routing_criteria,
             exclusion_criteria, expected_result
             (all strings), and positive_examples and negative_examples (nonempty arrays of agreed strings).
             agent_model_id is used to authorize the target model and is not rendered into the profile.
             Describe only this agent's scope; exclusions must not name other agents or prescribe another route.
+        :param shared: True for a Markdown profile in a shared Skill; false for standalone SKILL.md with YAML.
         """
-        from open_webui.utils.skill_files import frontmatter
-
         user = await authoring_user(__user__)
-        content = render(fields, authoring_template())
+        content = render(fields, authoring_template(), shared=shared)
         model = await writable_agent(fields["agent_model_id"].strip(), user)
-        return authoring_json({"agent_id": model.id, "name": frontmatter(content)["name"],
+        suggested = fields["skill_name"].strip()
+        name = (suggested if matching_routing_name(model.id, suggested, suggested)
+                else next(routing_name_candidates(model.id, suggested)))
+        return authoring_json({"agent_id": model.id, "name": name,
                                "description": fields["routing_description"].strip(), "content": content})
 
     async def save_routing_skill(self, fields: dict, skill_id: str, expected_version_id: str = "",

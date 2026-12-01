@@ -1,8 +1,3 @@
----
-name: "{{SKILL_NAME}}"
-description: "{{ROUTING_DESCRIPTION}}"
----
-
 # {{AGENT_NAME}}
 
 ## Когда выбирать агента

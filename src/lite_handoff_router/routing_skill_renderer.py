@@ -42,8 +42,8 @@ def matching_routing_name(model_id, suggested_name, name):
     return name == next(routing_name_candidates(model_id, suggested_name, int(suffix[1])))
 
 
-def render(fields: dict, template: str, *, resolved_name=None) -> str:
-    """Return SKILL.md. Both example lists must already be agreed with the author."""
+def render(fields: dict, template: str, *, resolved_name=None, shared=False) -> str:
+    """Render a shared Markdown profile or a standalone SKILL.md."""
     if not isinstance(fields, dict):
         raise ValueError("Input must be a JSON object")
     required = set(TEXT_FIELDS + EXAMPLE_FIELDS)
@@ -84,6 +84,9 @@ def render(fields: dict, template: str, *, resolved_name=None) -> str:
     values["skill_name"] = (name if matching_routing_name(model_id, suggested, name)
                             else next(routing_name_candidates(model_id, suggested)))
 
+    # Older custom templates already include the standalone Skill header.
+    if not template.startswith("---\n"):
+        template = '---\nname: "{{SKILL_NAME}}"\ndescription: "{{ROUTING_DESCRIPTION}}"\n---\n\n' + template
     # Model ID is a control input for authoring Tools, not part of the profile.
     expected = Counter({name.upper(): 1 for name in TEXT_FIELDS + EXAMPLE_FIELDS if name != "agent_model_id"})
     if Counter(TOKEN.findall(template)) != expected:
@@ -103,7 +106,9 @@ def render(fields: dict, template: str, *, resolved_name=None) -> str:
 
     for name in EXAMPLE_FIELDS:
         replacements[name.upper()] = "\n".join("- " + item.replace("\n", "\n  ") for item in values[name])
-    result = "---\n" + header + "\n---\n" + TOKEN.sub(lambda match: replacements[match.group(1)], body)
+    result = TOKEN.sub(lambda match: replacements[match.group(1)], body).lstrip("\n")
+    if not shared:
+        result = "---\n" + header + "\n---\n\n" + result
     if "{{" in result or "}}" in result:
         raise ValueError("Unresolved template placeholders")
     return result.rstrip() + "\n"
@@ -113,11 +118,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", default="-", help="JSON file, or - for stdin")
     parser.add_argument("--template", type=Path, help="Override the bundled template path")
+    parser.add_argument("--shared", action="store_true", help="Render a shared Markdown profile without YAML")
     args = parser.parse_args()
     try:
         source = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
         template_path = args.template or Path(__file__).resolve().parents[1] / "references/routing-skill-template.md"
-        result = render(json.loads(source), template_path.read_text(encoding="utf-8"))
+        result = render(json.loads(source), template_path.read_text(encoding="utf-8"), shared=args.shared)
     except (ValueError, OSError) as exc:
         parser.exit(2, "Error: " + str(exc) + "\n")
     sys.stdout.write(result)

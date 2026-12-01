@@ -74,6 +74,12 @@ class RoutingSkillRendererTests(unittest.TestCase):
         canonical = ROOT / "docs/templates/routing-skill/SKILL.md"
         self.assertEqual(canonical.read_text(encoding="utf-8"), TEMPLATE)
 
+    def test_shared_profile_contains_only_body(self):
+        body = render(fields(), TEMPLATE, shared=True)
+        self.assertTrue(body.startswith("# Прогнозист\n"))
+        self.assertNotIn(fields()["routing_description"], body)
+        self.assertEqual(body, render(fields(), TEMPLATE).split("\n---\n\n", 1)[1])
+
     def test_rejects_incomplete_or_malformed_inputs(self):
         cases = []
         for key in fields():
