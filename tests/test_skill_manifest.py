@@ -9,18 +9,18 @@ from lite_handoff_router.protocol import delegate_tool
 
 
 class SkillManifestTest(unittest.IsolatedAsyncioTestCase):
-    async def test_shared_catalog_uses_pinned_descriptions_and_escaped_paths(self):
+    async def test_shared_catalog_uses_pinned_descriptions_and_escaped_ids(self):
         adapter = SimpleNamespace(skill=AsyncMock())
         registry = {name: {"agent_id": name, "skill_id": "shared", "name": "Shared routes",
                            "description": "Forecast & review", "path": f"profiles/{name}.md"}
                     for name in ("a", "b&c")}
         prompt = await manifest(adapter, ["shared"], None, registry)
         entries = self.entries(prompt)
-        self.assertEqual([entry["id"] for entry in entries], ["shared", "shared"])
-        self.assertEqual(list(entries[0]), ["id", "agent_id", "agent_name", "name", "description", "path"])
+        self.assertEqual([entry["agent_id"] for entry in entries], ["a", "b&c"])
+        self.assertEqual(list(entries[0]), ["agent_id", "agent_name", "description"])
         self.assertEqual(entries[1]["description"], "Forecast & review")
-        self.assertEqual(entries[1]["path"], "profiles/b&c.md")
-        self.assertIn("profiles/b&amp;c.md", prompt)
+        self.assertNotIn("profiles/", prompt)
+        self.assertIn("<agent_id>b&amp;c</agent_id>", prompt)
         adapter.skill.assert_not_awaited()
         state = {"registry": registry}
         ordinary = delegate_tool(None, None, None, None, state)
@@ -28,7 +28,7 @@ class SkillManifestTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ordinary["spec"]["parameters"]["properties"]["agent_id"]["enum"], list(registry))
         self.assertEqual(parallel["spec"]["parameters"]["properties"]["agent_id"]["enum"], list(registry))
         guidance = routing_guidance()
-        for phrase in ("read_skill_file(id=id, path=path)", "next_offset", "view_skill(id=id)",
+        for phrase in ("read_routing_profile(agent_id=...)", "next_offset", "same agent_id",
                        "If reading fails", "lite_delegate or any delegate_task"):
             self.assertIn(phrase, guidance)
 
@@ -64,9 +64,9 @@ class SkillManifestTest(unittest.IsolatedAsyncioTestCase):
         prompt = await manifest(adapter, ["route"], None, registry)
         entries = self.entries(prompt)
         self.assertEqual([e["agent_name"] for e in entries], ["Исследователь", "Аналитик", "legacy"])
-        self.assertTrue(all(e["name"] == "Routing rules" for e in entries))
+        self.assertTrue(all("name" not in e for e in entries))
         self.assertIn("Do not delegate merely to describe capabilities", routing_guidance())
-        adapter.skill.assert_awaited_once_with("route", None)
+        adapter.skill.assert_not_awaited()
 
     async def test_empty_router_catalog_explicitly_has_no_agents_even_with_base_skills(self):
         adapter = SimpleNamespace(skill=AsyncMock(return_value={"name": "Base skill"}))

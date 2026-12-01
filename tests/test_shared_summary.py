@@ -12,12 +12,31 @@ from lite_handoff_router.history import agent_projection, router_projection
 from lite_handoff_router.observation import check_initial_stream, observe_response
 from lite_handoff_router.prompt_usage import last_prompt_tokens, prompt_token_count, restore_prompt_usage
 from lite_handoff_router.provider_errors import ProviderContextOverflow
-from lite_handoff_router.shared_summary import SharedSummary
+from lite_handoff_router.shared_summary import SharedSummary, shared_turns
 from lite_handoff_router.summary_response import SummaryGenerationError, summary_response_text
 from tests.test_history import turn
+from tests.test_protocol import call
 
 
 class SharedSummaryTest(IsolatedAsyncioTestCase):
+    def test_routing_profile_does_not_become_shared_summary_material(self):
+        source = [
+            {"role": "user", "content": "Route this question"},
+            {"role": "assistant", "tool_calls": [
+                call("read_routing_profile", "read", {"agent_id": "a", "path": "profiles/PRIVATE_PATH.md"})
+            ]},
+            {"role": "tool", "tool_call_id": "read", "content": "PRIVATE_PROFILE_BODY"},
+            {"role": "assistant", "content": "Visible answer"},
+            {"role": "user", "content": "Another question"},
+        ]
+        state = {"source": source, "user_boundary": 4, "audit": [], "context_policy": {}}
+        summary = str(shared_turns(state))
+        self.assertIn("Visible answer", summary)
+        self.assertNotIn("PRIVATE_", summary)
+        projected = str(router_projection(state, set(), set()))
+        self.assertIn("read_routing_profile", projected)
+        self.assertNotIn("PRIVATE_", projected)
+
     async def test_summary_body_formats_preserve_utf8_and_keep_the_last_snapshot(self):
         events = [
             {"choices": [{"delta": {"content": "Дельта"}}]},

@@ -127,24 +127,20 @@ Tool-результаты попадают туда после применен�
 guidance чтения Skills и допустимые системные добавления. XML-каталоги
 передаются отдельным строковым результатом `list_available_skills`. Routing-каталог имеет точную
 структуру ниже; обычный каталог идёт вторым блоком `<available_skills>`. Значения XML
-экранируются encoder-ом. Для чтения `view_skill(id=...)` получает значение поля `<id>`, а для передачи `lite_delegate` — `<agent_id>`.
+экранируются encoder-ом. Router передаёт поле `agent_id` в `read_routing_profile` и затем в инструмент передачи.
 
 ```xml
 <routing_skills>
-  <skill>
-    <id>route-a</id>
+  <agent>
     <agent_id>agent-a</agent_id>
     <agent_name>Agent A</agent_name>
-    <name>Routing A</name>
     <description>Вопросы профиля A</description>
-  </skill>
-  <skill>
-    <id>route-b</id>
+  </agent>
+  <agent>
     <agent_id>agent-b</agent_id>
     <agent_name>Agent B</agent_name>
-    <name>Routing B</name>
     <description>Вопросы профиля B</description>
-  </skill>
+  </agent>
 </routing_skills>
 <available_skills>
   <skill>
@@ -158,8 +154,10 @@ guidance чтения Skills и допустимые системные доба
 Каталог добавляется сервером как пара `assistant.tool_calls` → `role=tool`,
 по тому же формату, что native preload OWUI. Это текущий служебный контекст,
 не вызов модели: callable/schema `list_available_skills` не предоставляется,
-успешным чтением routing Skill эта пара не считается. Полные инструкции
-по-прежнему загружаются через `view_skill`.
+успешным чтением routing-профиля эта пара не считается. Текущие страницы
+`read_routing_profile` остаются в цепочке Router до отзыва доступа. В последующих
+ходах сохраняются сведения об операции без текста и пути. Рабочие Skills
+загружаются через `view_skill`.
 
 Router получает каталог на каждой подготовке. Агент и параллельный работник
 получают XML-каталог и читателей при наличии доступных Skills.

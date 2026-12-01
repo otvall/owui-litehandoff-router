@@ -205,38 +205,22 @@ class OWUIAdapter:
             raise ValueError(f'Skill "{skill_id}" is inactive')
         return as_dict(skill)
 
-    async def routing_skill_snapshot(self, skill_id, user, version_id=None):
+    async def routing_skill_snapshot(self, skill_id, user, version_id=None, *, require_version=True):
         from open_webui.models.skills import get_skill_snapshot
         from open_webui.routers.skills import authorized_skill
 
         skill = await authorized_skill(skill_id, user)
-        if not skill.is_active or not skill.version_id:
+        if not skill.is_active or (require_version and not skill.version_id):
             raise ValueError("Routing Skill is inactive or has no saved version")
         version_id = version_id or skill.version_id
         return {**await get_skill_snapshot(skill, version_id), "version_id": version_id}
 
-    async def render_routing_read(self, name, arguments, skill_name, files):
-        from open_webui.utils.skill_files import (
-            file_summaries, grep_skill_content, skill_content_page, skill_overview,
-        )
+    async def routing_profile_page(self, content, offset):
+        from open_webui.models.config import Config
+        from open_webui.utils.skill_files import SKILL_CONTENT_MAX_CHARS, skill_content_page
 
-        if name == "view_skill":
-            overview = await skill_overview(files["SKILL.md"]["content"], file_summaries(list(files.values())))
-            result = {"id": arguments["id"], "name": skill_name, **overview}
-        elif name == "read_skill_file":
-            path = arguments["path"]
-            if path not in files:
-                raise ValueError("Routing profile is unavailable in the prepared version")
-            page = await skill_content_page(files[path]["content"], arguments["offset"], arguments["max_chars"])
-            result = {"path": path, **page}
-        else:
-            path = arguments.get("path")
-            if path is not None and path not in files:
-                raise ValueError("Routing profile is unavailable in the prepared version")
-            selected = [files[path]] if path is not None else list(files.values())
-            return await asyncio.to_thread(grep_skill_content, selected, arguments["pattern"],
-                                           arguments["case_insensitive"], arguments["max_results"])
-        return json.dumps(result, ensure_ascii=False)
+        limit = await Config.get("skills.content_max_chars") or SKILL_CONTENT_MAX_CHARS
+        return await skill_content_page(content, offset, limit, limit=limit)
 
     async def owner(self, model):
         identifier = (model.get("info") or {}).get("user_id")

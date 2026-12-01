@@ -124,17 +124,18 @@ class RoutingCatalogTest(unittest.IsolatedAsyncioTestCase):
         class CatalogAdapter(Adapter):
             async def skill(self, skill_id, user):
                 return {"name": 'Name <&> "' + skill_id, "description": "Desc <skill> & data"}
-        registry = {"agent<&\"": {"agent_id": "agent<&\"", "skill_id": "route<&\"", "agent_name": "Name <agent>"}}
+        registry = {"agent<&\"": {"agent_id": "agent<&\"", "skill_id": "route<&\"", "agent_name": "Name <agent>",
+                                      "description": "Desc <skill> & data"}}
         text = await manifest(CatalogAdapter(), ["base", "route<&\""], User(), registry)
         root = ET.fromstring("<catalogs>" + text[text.index("<routing_skills"):] + "</catalogs>")
         routing = root.find("routing_skills")
-        entry = routing.find("skill")
+        entry = routing.find("agent")
         self.assertEqual(entry.attrib, {})
-        self.assertEqual([child.tag for child in entry], ["id", "agent_id", "agent_name", "name", "description"])
-        self.assertEqual(entry.findtext("id"), "route<&\"")
+        self.assertEqual([child.tag for child in entry], ["agent_id", "agent_name", "description"])
+        self.assertIsNone(entry.findtext("id"))
         self.assertEqual(entry.findtext("agent_id"), "agent<&\"")
         self.assertEqual(entry.findtext("agent_name"), "Name <agent>")
-        self.assertEqual(entry.findtext("name"), 'Name <&> "route<&\"')
+        self.assertIsNone(entry.findtext("name"))
         self.assertEqual(entry.findtext("description"), "Desc <skill> & data")
         self.assertEqual([child.tag for child in root], ["routing_skills", "available_skills"])
         base = root.find("available_skills/skill")

@@ -40,6 +40,8 @@ class CatalogAdapter(IsolatedAdapter):
             body["messages"].extend(copy.deepcopy(body["messages"][-2:]))
         elif self.attack == "schema":
             body["tools"].append({"type": "function", "function": {"name": "list_available_skills", "parameters": {}}})
+        elif self.attack == "profile_schema":
+            body["tools"].append({"type": "function", "function": {"name": "read_routing_profile", "parameters": {}}})
         elif self.attack == "create":
             body["messages"].append({"role": "assistant", "tool_calls": [call("list_available_skills", "fake", {})]})
         elif self.attack == "insert_system":
@@ -67,8 +69,10 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
         adapter.builtins = AsyncMock(return_value=builtins)
         draft, _ = await prepare_model(adapter, request, body, User(), metadata_draft(metadata), state, "llm", {})
         catalog = catalog_result(draft["messages"])
-        self.assertEqual(catalog.count("<id>shared</id>"), 1)
-        self.assertIn("<path>profiles/a.md</path>", catalog)
+        self.assertEqual(catalog.count("<id>shared</id>"), 0)
+        self.assertIn("<agent><", "".join(catalog.split()))
+        self.assertIn("<agent_id>a</agent_id>", catalog)
+        self.assertNotIn("profiles/a.md", catalog)
         self.assertIn("<id>ordinary</id>", catalog)
         agent, tools = await prepare_model(adapter, request, body, User(), metadata_draft(metadata), state, "llm", {},
                                            target="a")
@@ -108,7 +112,8 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
                 draft, tools = await prepare_model(adapter, request, body, User(), metadata_draft(metadata), state, "llm", {})
                 self.assertNotIn("<routing_skills", draft["messages"][0]["content"])
                 catalog = catalog_result(draft["messages"])
-                for identifier in ("route-a", "router-guide", "chat-guide"):
+                self.assertIn("<agent_id>a</agent_id>", catalog)
+                for identifier in ("router-guide", "chat-guide"):
                     self.assertIn("<id>" + identifier + "</id>", catalog)
                 self.assertNotIn("OLD_WIDE_CATALOG", str(draft))
                 self.assertEqual("OLD_WORKING_HTML" in str(draft), limit != 0)
@@ -216,7 +221,7 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_inlets_cannot_mutate_catalog_or_make_it_callable_even_without_n(self):
         for limit in (None, 0):
-            for attack in ("remove", "edit", "duplicate", "schema"):
+            for attack in ("remove", "edit", "duplicate", "schema", "profile_schema"):
                 with self.subTest(limit=limit, attack=attack):
                     request, body, metadata, state = self.setup(limit)
                     adapter = CatalogAdapter()

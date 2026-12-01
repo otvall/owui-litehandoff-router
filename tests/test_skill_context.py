@@ -23,7 +23,7 @@ class SkillContextTest(unittest.IsolatedAsyncioTestCase):
         metadata.update(skill_ids=["foreign"], chat_context={"mentioned_skill_ids": ["foreign"], "skill_versions": {"foreign": "v0", "router-guide": "old"}})
         adapter = IsolatedAdapter()
         routed, _ = await prepare_model(adapter, request, body, User(), metadata_draft(metadata), state, "llm", {})
-        self.assertEqual(routed["metadata"]["lite_skill_scope"]["skill_ids"], ["router-guide", "card-extra", "route-a"])
+        self.assertEqual(routed["metadata"]["lite_skill_scope"]["skill_ids"], ["router-guide", "card-extra"])
         self.assertEqual(routed["metadata"]["chat_context"]["skill_versions"], {})
         self.assertNotIn("mentioned_skill_ids", routed["metadata"]["chat_context"])
         self.assertNotIn("BROAD_FOREIGN_INSTRUCTIONS", str(routed["messages"]))

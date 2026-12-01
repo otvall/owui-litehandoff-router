@@ -127,7 +127,7 @@ class RouterTest(unittest.IsolatedAsyncioTestCase):
         body, tools = await prepare_model(adapter, request, {}, User(), {}, state, "llm", {})
         self.assertTrue({"base_helper", "card_helper", "run_command", "lite_delegate", "view_skill"} <= tools.keys())
         systems = "\n".join(m["content"] for m in body["messages"] if m["role"] == "system")
-        for expected in ("card-skill", "base-skill", "route-a"):
+        for expected in ("card-skill", "base-skill", "<agent_id>a</agent_id>"):
             self.assertIn(expected, catalog_result(body["messages"]))
         self.assertIn("Terminal prompt", systems)
         self.assertIn("Router", systems)
@@ -170,12 +170,14 @@ class RouterTest(unittest.IsolatedAsyncioTestCase):
         one, two = await asyncio.gather(prepare("agent-a", []), prepare("agent-b", []))
         for agent, (body, tools) in zip(("agent-a", "agent-b"), (one, two)):
             self.assertEqual(tools["lite_delegate"]["spec"]["parameters"]["properties"]["agent_id"]["enum"], [agent])
+            self.assertEqual(tools["read_routing_profile"]["spec"]["parameters"]["properties"]["agent_id"]["enum"], [agent])
             self.assertIn('<agent_id>' + agent + '</agent_id>', catalog_result(body["messages"]))
-            self.assertIn('<id>route-' + agent + '</id>', catalog_result(body["messages"]))
+            self.assertNotIn('<id>route-' + agent + '</id>', catalog_result(body["messages"]))
         self.assertNotIn("lite_delegate", shared)
         self.assertIsNot(one[1]["lite_delegate"]["spec"], two[1]["lite_delegate"]["spec"])
         body, tools = await prepare(None, ["base-skill"])
         self.assertNotIn("lite_delegate", tools)
+        self.assertNotIn("read_routing_profile", tools)
         self.assertIn("base_helper", tools)
         self.assertIn("base-skill", catalog_result(body["messages"]))
 
@@ -197,7 +199,7 @@ class RouterTest(unittest.IsolatedAsyncioTestCase):
             result = await pipe.pipe(body, request, {"id": "u"}, metadata)
         self.assertEqual(adapter.assertion, "base works")
         self.assertEqual(len(adapter.calls), 1)
-        self.assertIn('<id>route-a</id>', str(adapter.calls))
+        self.assertIn('<agent_id>agent-a</agent_id>', str(adapter.calls))
         self.assertNotIn("tool_ids", body)
         self.assertNotIn("skill_ids", body)
         self.assertNotIn("tool_ids", metadata)

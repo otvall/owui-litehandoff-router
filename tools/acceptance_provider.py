@@ -52,10 +52,10 @@ async def completion(request: Request):
     if body["model"] == "router-llm" and "profile" in question.lower() and "lite_delegate" in tools:
         enum = tools["lite_delegate"]["parameters"]["properties"]["agent_id"]["enum"]
         target = next((i for i in enum if i.startswith("agent-b") and "profile b" in question.lower()), enum[0])
-        has_read = any(c.get("function", {}).get("name") == "view_skill"
+        has_read = any(c.get("function", {}).get("name") == "read_routing_profile"
                        for m in current for c in m.get("tool_calls", []))
         if not has_read:
-            function, args = "view_skill", {"id": "route-" + target.removeprefix("agent-")}
+            function, args = "read_routing_profile", {"agent_id": target}
         else:
             if "revoke access" in question.lower():
                 gate = Path(__file__).resolve().parent

@@ -6,7 +6,7 @@ import json
 import re
 
 from .protocol import actual_user, completed_pairs, object_value, tool_image, last_user
-from .skills import READERS, SKILL_CATALOG
+from .skills import READERS, ROUTING_PROFILE_READER, SKILL_CATALOG
 from .native_context import NATIVE_CONTEXT_NAMES, native_record, project_native_results
 from .tool_history import result_status
 
@@ -172,7 +172,13 @@ def reconstruct(messages, selected, *, images=False, positions=None, assistant_c
     return output
 
 
-def router_projection(state, tool_names, skill_ids, *, window=None, routing_paths=()):
+def current_profile_reads(state):
+    return {agent_id for call in state["audit"]
+            if call.get("name") == ROUTING_PROFILE_READER and call.get("executor") == {"kind": "router"}
+            and isinstance(agent_id := object_value(call.get("arguments")).get("agent_id"), str)}
+
+
+def router_projection(state, tool_names, skill_ids, *, window=None, readable_profiles=()):
     messages = state["source"]
     boundary = state.get("user_boundary", last_user(messages))
     exchanges = analyze(messages, current_boundary=boundary, audit=state.get("audit", []))
@@ -205,26 +211,23 @@ def router_projection(state, tool_names, skill_ids, *, window=None, routing_path
         destination = by_turn.get(exchange.turn)
         belongs = (destination is not None and exchange.executor == {
             "kind": "agent", "agent_id": destination[1]["agent_id"]})
-        if name in READERS:
+        if name == ROUTING_PROFILE_READER:
+            agent_id = object_value(call["function"].get("arguments")).get("agent_id")
+            if exchange.batch > boundary and exchange.executor.get("kind") == "router":
+                if (isinstance(agent_id, str) and agent_id in readable_profiles) or result_status(content) == "error":
+                    selected.append(exchange)
+                continue
+            route_stubs[exchange.batch, exchange.call_index] = json.dumps(
+                {"agent_id": agent_id} if isinstance(agent_id, str) else {})
+            overrides[exchange.result_index] = {
+                "tool": name, "agent_id": agent_id if isinstance(agent_id, str) else None,
+                "status": result_status(content),
+            }
+        elif name in READERS:
             arguments = object_value(call.get("function", {}).get("arguments"))
             skill_id = arguments.get("id")
             shared = (bool(state.get("routing_skill_id")) and isinstance(skill_id, str)
                       and skill_id.lower() == state["routing_skill_id"])
-            if shared and exchange.batch > boundary:
-                # OWUI strips extra Tool arguments, so a supplied path cannot narrow an overview.
-                path = None if name == "view_skill" else arguments.get("path")
-                if path is None:
-                    allowed = bool(routing_paths) and all(entry.get("path") in routing_paths
-                                                           for entry in state["registry"].values())
-                else:
-                    allowed = isinstance(path, str) and path in routing_paths
-                if not allowed:
-                    if result_status(content) != "error":
-                        continue
-                    selected.append(exchange)
-                    route_stubs[exchange.batch, exchange.call_index] = json.dumps({"id": skill_id})
-                    overrides[exchange.result_index] = {"error": "Routing profile is outside the current scope"}
-                    continue
             if (exchange.batch > boundary and exchange.executor.get("kind") == "router"
                     and name in tool_names and skill_is_current(messages, exchange, skill_ids)):
                 selected.append(exchange)
@@ -425,7 +428,7 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
     events, moved = [], []
     reply = None
     excluded = READERS | NATIVE_CONTEXT_NAMES | {
-        HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, "lite_delegate", "delegate_task"}
+        HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, "lite_delegate", "delegate_task"}
     for i in range(handoff.batch, end):
         message = messages[i]
         if message.get("role") != "assistant":
@@ -488,7 +491,7 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
         previous = next((i for i in range(index - 1, -1, -1) if messages[i].get("role") == "assistant"), -1)
         group = [e for e in exchanges if e.batch == previous and e.result_index < index]
         if any(e.result_index in selected_results for e in group) and all(
-            e.result_index in selected_results or exchange_name(messages, e) in READERS | {"lite_delegate"} for e in group
+            e.result_index in selected_results or exchange_name(messages, e) in READERS | {"lite_delegate", ROUTING_PROFILE_READER} for e in group
         ):
             image_indices.add(index)
     positions = {}
@@ -508,6 +511,6 @@ def historical_origins(state, selected, positions, boundary):
 
 def ordinary_exchange(state, exchange):
     messages = state["source"]
-    return (exchange_name(messages, exchange) not in READERS | {"lite_delegate"}
+    return (exchange_name(messages, exchange) not in READERS | {"lite_delegate", ROUTING_PROFILE_READER}
             and not native_record(state, messages[exchange.batch]["tool_calls"][exchange.call_index],
                                   messages[exchange.result_index]))

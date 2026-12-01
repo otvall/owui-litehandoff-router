@@ -63,74 +63,94 @@ class NativeSharedReadersTest(unittest.IsolatedAsyncioTestCase):
             ("profiles/a.md", "alpha needle allowed"),
             ("profiles/b.md", "needle PRIVATE_B"),
         )]
-        skill = await Skills.insert_new_skill(owner.id, SkillForm(id=shared, name=shared, files=files))
+        from open_webui.models.config import Config
+        from lite_handoff_router.skills import ROUTING_PROFILE_READER
+
+        previous_limit = await Config.get("skills.content_max_chars")
+        self.addAsyncCleanup(Config.upsert, {"skills.content_max_chars": previous_limit})
+        await Config.upsert({"skills.content_max_chars": 6})
+        skill = await Skills.insert_new_skill(bob.id, SkillForm(id=shared, name=shared, files=files))
+        await AccessGrants.grant_access("skill", shared, "user", owner.id, "read")
+        separate = shared + "-legacy"
+        old = await Skills.insert_new_skill(owner.id, SkillForm(id=separate, name=separate, content="legacy profile"))
         adapter = OWUIAdapter()
         with self.assertRaises(Exception):
             await adapter.skill(shared, alice)
 
-        async def prepare(actor):
-            registry, _ = await discover(adapter, request, actor, {}, router, routing_skill_id=shared)
+        async def prepare(actor, *, legacy=False):
+            req = Request({"type": "http", "app": app, "headers": []})
+            folder = "" if legacy else shared
+            registry, _ = await discover(adapter, req, actor, {a: separate}, router, routing_skill_id=folder)
             body, metadata = {"model": router, "messages": [{"role": "user", "content": "Question"}]}, {}
-            state = begin(request, body, metadata, actor.id, registry, [], [], [shared],
-                          chat_skill_ids=[shared], routing_skill_id=shared)
-            draft, tools = await prepare_model(adapter, request, body, actor, metadata_draft(metadata), state, "llm", {})
-            return body, metadata, state, draft, tools
+            state = begin(req, body, metadata, actor.id, registry, [], [], [shared, separate],
+                          chat_skill_ids=[shared, separate], routing_skill_id=folder)
+            state["routing_trace"] = {"events": []}
+            draft, tools = await prepare_model(adapter, req, body, actor, metadata_draft(metadata), state, "llm", {})
+            return req, body, metadata, state, draft, tools
 
-        _, _, _, draft_b, tools_b = await prepare(bob)
-        self.assertIn("profiles/b.md", catalog_result(draft_b["messages"]))
-        self.assertNotIn("profiles/a.md", catalog_result(draft_b["messages"]))
-        body, metadata, state, draft, tools = await prepare(alice)
-        self.assertIn("profiles/a.md", catalog_result(draft["messages"]))
-        self.assertNotIn("profiles/b.md", catalog_result(draft["messages"]))
-        read = await adapter.refresh(tools["read_skill_file"]["callable"], {"__metadata__": {}})
-        listing, grep = (tools[name]["callable"] for name in ("view_skill", "grep_skill_files"))
-        overview = json.loads(await listing(id=shared))
-        self.assertIn("profiles/a.md", str(overview))
-        self.assertNotIn("profiles/b.md", str(overview))
-        self.assertNotIn("agents.json", str(overview))
-        search = json.loads(await grep(id=shared, pattern="needle"))
-        self.assertEqual(search["total_matches"], 1)
-        self.assertNotIn("PRIVATE_B", str(search))
-        for path in ("agents.json", "profiles/b.md", "profiles/../SKILL.md"):
-            with self.assertRaisesRegex(ValueError, "current model scope"):
-                await read(id=shared, path=path)
-            with self.assertRaisesRegex(ValueError, "current model scope"):
-                await grep(id=shared, pattern="needle", path=path)
-        first = json.loads(await read(id=shared, path="profiles/a.md", max_chars=5))
-        self.assertEqual(first, {"path": "profiles/a.md", "content": "alpha", "next_offset": 5})
+        _, _, _, _, draft_b, tools_b = await prepare(bob)
+        self.assertIn(f"<agent_id>{b}</agent_id>", catalog_result(draft_b["messages"]))
+        self.assertNotIn(f"<agent_id>{a}</agent_id>", catalog_result(draft_b["messages"]))
+        req, body, metadata, state, draft, tools = await prepare(alice)
+        self.assertIn(f"<agent_id>{a}</agent_id>", catalog_result(draft["messages"]))
+        self.assertNotIn("profiles/", catalog_result(draft["messages"]))
+        self.assertNotIn(shared, draft["metadata"]["lite_skill_scope"]["skill_ids"])
+        read = await adapter.refresh(tools[ROUTING_PROFILE_READER]["callable"], {"__metadata__": {}})
+        with self.assertRaisesRegex(ValueError, "current routing catalog"):
+            await read(agent_id=b)
+        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+            await read(agent_id=a, offset=True)
+        with self.assertRaisesRegex(ValueError, "outside the profile"):
+            await read(agent_id=a, offset=100)
+        first = json.loads(await read(agent_id=a))
+        self.assertEqual(first, {"agent_id": a, "content": "alpha ", "next_offset": 6})
         files[2]["content"] = "new version of allowed profile"
         await Skills.update_skill_by_id(shared, SkillForm(
             id=shared, name=shared, files=files, expected_version_id=skill.version_id).model_dump(exclude_none=True),
-            user_id=owner.id)
-        second = await read(id=shared, path="profiles/a.md", offset=first["next_offset"])
-        self.assertIn("needle allowed", second)
+            user_id=bob.id)
+        second = await read(agent_id=a, offset=first["next_offset"])
+        self.assertEqual(json.loads(second)["content"], "needle")
+        third = json.loads(await read(agent_id=a, offset=12))
+        self.assertEqual(third["content"], " allow")
+        last = json.loads(await read(agent_id=a, offset=18))
+        self.assertIsNone(last["next_offset"])
+        arguments = {"agent_id": a, "offset": 6}
         state["source"] += [
-            {"role": "assistant", "tool_calls": [call("read_skill_file", "page", {"id": shared, "path": "profiles/a.md"})]},
+            {"role": "assistant", "tool_calls": [call(ROUTING_PROFILE_READER, "page", arguments)]},
             {"role": "tool", "tool_call_id": "page", "content": second},
-            {"role": "assistant", "tool_calls": [call("view_skill", "overview", {"id": shared, "path": "SKILL.md"})]},
-            {"role": "tool", "tool_call_id": "overview", "content": json.dumps(overview)},
         ]
         state["generation"] = 1
-        state["audit"] = [
-            {"id": "page", "name": "read_skill_file", "executor": {"kind": "router"},
-             "generation": 1, "arguments": {"id": shared, "path": "profiles/a.md"}},
-            {"id": "overview", "name": "view_skill", "executor": {"kind": "router"},
-             "generation": 2, "arguments": {"id": shared, "path": "SKILL.md"}},
-        ]
-        continuation, _ = await prepare_model(adapter, request, body, alice, metadata_draft(metadata), state, "llm", {})
-        self.assertIn("needle allowed", str(continuation["messages"]))
+        state["context_policy"]["tool_result_history_limit"] = 0
+        state["audit"] = [{"id": "page", "name": ROUTING_PROFILE_READER, "executor": {"kind": "router"},
+                           "generation": 1, "arguments": arguments}]
+        continuation, _ = await prepare_model(adapter, req, body, alice, metadata_draft(metadata), state, "llm", {})
+        self.assertIn(second, [m.get("content") for m in continuation["messages"]])
         agent, agent_tools = await prepare_model(
-            adapter, request, body, alice, metadata_draft(metadata), state, "llm", {}, target=a)
-        self.assertNotIn("profiles/a.md", str(agent["messages"]))
-        self.assertNotIn("read_skill_file", agent_tools)
+            adapter, req, body, alice, metadata_draft(metadata), state, "llm", {}, target=a)
+        self.assertNotIn(second, [m.get("content") for m in agent["messages"]])
+        self.assertNotIn(ROUTING_PROFILE_READER, agent_tools)
         await AccessGrants.revoke_access("model", a, "user", alice.id, "read")
-        with self.assertRaisesRegex(ValueError, "current model scope"):
-            await read(id=shared, path="profiles/a.md", offset=first["next_offset"])
-        self.assertNotIn("profiles/a.md", await listing(id=shared))
-        self.assertIn("PRIVATE_B", await tools_b["read_skill_file"]["callable"](id=shared, path="profiles/b.md"))
-        revoked, _ = await prepare_model(adapter, request, body, alice, metadata_draft(metadata), state, "llm", {})
-        self.assertNotIn("needle allowed", str(revoked["messages"]))
-        self.assertFalse(any(message.get("tool_call_id") == "overview" for message in revoked["messages"]))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            await read(agent_id=a, offset=first["next_offset"])
+        revoked, _ = await prepare_model(adapter, req, body, alice, metadata_draft(metadata), state, "llm", {})
+        self.assertNotIn(second, [m.get("content") for m in revoked["messages"]])
+        self.assertIn("needle", await tools_b[ROUTING_PROFILE_READER]["callable"](agent_id=b))
+
         await AccessGrants.grant_access("model", a, "user", alice.id, "read")
-        _, _, _, _, fresh = await prepare(alice)
-        self.assertIn("new version", await fresh["read_skill_file"]["callable"](id=shared, path="profiles/a.md"))
+        _, _, _, _, _, fresh = await prepare(alice)
+        self.assertIn("new ve", await fresh[ROUTING_PROFILE_READER]["callable"](agent_id=a))
+        await AccessGrants.revoke_access("skill", shared, "user", owner.id, "read")
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            await read(agent_id=a, offset=6)
+        self.assertEqual({event["status"] for event in state["routing_trace"]["events"]},
+                         {"page", "completed", "failed"})
+
+        await AccessGrants.grant_access("skill", shared, "user", owner.id, "read")
+        _, _, _, _, _, legacy_tools = await prepare(alice, legacy=True)
+        legacy = legacy_tools[ROUTING_PROFILE_READER]["callable"]
+        self.assertIn("legacy", await legacy(agent_id=a))
+        await Skills.update_skill_by_id(separate, SkillForm(
+            id=separate, name=separate, content="changed text", expected_version_id=old.version_id,
+        ).model_dump(exclude_none=True), user_id=owner.id)
+        self.assertIn(" profi", await legacy(agent_id=a, offset=6))
+        self.assertIn("le", await legacy(agent_id=a, offset=12))

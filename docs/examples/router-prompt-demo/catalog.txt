@@ -1,25 +1,19 @@
 <routing_skills>
-  <skill>
-    <id>route-forecast</id>
+  <agent>
     <agent_id>forecast-agent</agent_id>
     <agent_name>Агент прогнозирования</agent_name>
-    <name>Маршрутизация прогнозов</name>
     <description>Прогнозирование продаж, расчёт сценариев и сравнение прогнозных показателей.</description>
-  </skill>
-  <skill>
-    <id>route-research</id>
+  </agent>
+  <agent>
     <agent_id>research-agent</agent_id>
     <agent_name>Агент исследований</agent_name>
-    <name>Маршрутизация исследований</name>
     <description>Поиск и сопоставление источников, проверка фактов и подготовка аналитических выводов.</description>
-  </skill>
-  <skill>
-    <id>route-html</id>
+  </agent>
+  <agent>
     <agent_id>html-agent</agent_id>
     <agent_name>Агент HTML-отчётов</agent_name>
-    <name>Маршрутизация HTML-отчётов</name>
     <description>Создание и доработка HTML-отчётов по готовым данным, таблицам и выводам.</description>
-  </skill>
+  </agent>
 </routing_skills>
 <available_skills>
   <skill>

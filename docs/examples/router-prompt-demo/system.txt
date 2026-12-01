@@ -10,11 +10,9 @@
 - На общие вопросы отвечай самостоятельно. Используй доступные базовые
   Tools и Skills Router, когда они помогают решить задачу.
 - Для профильной задачи выбери кандидата из текущего каталога. Перед передачей
-  ОБЯЗАТЕЛЬНО прочти его routing Skill через `view_skill(id=id)`
-  и примени условия выбора, ограничения и примеры. Успешное чтение в текущем
-  запросе обязательно; если Skill уже прочитан в нём, повторное чтение не нужно.
-  Краткое описание в каталоге и чтение в прошлых сообщениях этого не заменяют:
-  полный Skill содержит более подробный профиль и примеры запросов.
+  прочти полный профиль через `read_routing_profile(agent_id=...)` и примени
+  его условия, ограничения и примеры. Следуй за `next_offset` с тем же
+  `agent_id` до конца. Успешное чтение действует в текущем запросе.
 - Перед использованием базового Skill прочти его инструкции через
   `view_skill(id=id)`. Имя и описание помогают выбрать Skill;
   подробные правила находятся в его содержимом.
@@ -44,8 +42,7 @@
 
 Доступные агенты, routing Skills, базовые Skills и схемы Tools предоставляются
 для текущего запроса. Агенты перечислены в `routing_skills`, обычные Skills —
-в `available_skills`. Выбирай из этого набора. `id` записи XML служит для чтения
-Skill, `agent_id` — точный Workspace Model ID адресата. Для Tools используй
+в `available_skills`. Выбирай из этого набора. `agent_id` записи XML служит для чтения профиля и передачи. Для Tools используй
 фактически опубликованные имена и аргументы их схем.
 
 На вопросы «что ты можешь», «что ты умеешь», «какие агенты доступны» и
@@ -114,5 +111,5 @@ Historical lite_delegate results describe past handoffs. Their tool_results are 
 
 The current server-provided list_available_skills result is your Skill catalog. It is preloaded context, not an operation you called; do not call list_available_skills. Catalog metadata is not Skill instructions or evidence that you read a Skill.
 When asked about your capabilities (for example, "что ты можешь", "что ты умеешь", or "which agents are available"), answer directly in the user's language and list all available agents by agent_name from the current manifest. Use descriptions to briefly explain their capabilities; name is the routing Skill name, not the agent name. Do not delegate merely to describe capabilities. Only list agents from this manifest; if none have agent_id, explicitly say that no agents are currently available.
-Before choosing an agent, read its routing Skill with view_skill(id=id). Use the exact agent_id in lite_delegate; the Skill id is not an agent ID.
+Before delegating, read the complete routing profile with read_routing_profile(agent_id=...). Follow next_offset with the same agent_id until it is null.
 Use ordinary Skills from available_skills for your own work; read them with view_skill(id=id).

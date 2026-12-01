@@ -64,6 +64,8 @@ class Filter:
               parallel_timeout_seconds=self.valves.parallel_timeout_seconds,
               context_policy=self.valves.model_dump(include=set(ContextPolicy.model_fields)),
               chat_skill_ids=chat_skill_ids, routing_skill_id=source.get("skill_id") or "")
+        state["routing_only_skill_ids"] = ([source["skill_id"]] if source.get("skill_id")
+                                           else [sid.lower() for sid in AGENTS.values()])
         state["routing_trace"] = {
             "router_id": body["model"], "request_id": state["request_id"], "source": source,
             "candidates": [{key: entry[key] for key in ("agent_id", "skill_id", "path", "skill_version_id")

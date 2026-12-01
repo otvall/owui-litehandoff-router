@@ -535,7 +535,6 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
         from open_webui.models.chats import Chats, ChatForm
         from open_webui.models.users import Users
         from lite_handoff_router.routing_trace import record_routing_event, ROUTING_TRACE
-        from lite_handoff_router.skills import observe_routing_reader
         from lite_handoff_router.owui_adapter import OWUIAdapter
 
         admin = await Users.insert_new_user("trace-admin-" + self.suffix, "Admin",
@@ -561,10 +560,8 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
                  "registry": {"agent": {"agent_id": "agent", "skill_id": "route", "path": "profiles/a.md"}},
                  "routing_trace": {"source": {"version_id": "historic"}, "events": []}}
         adapter = OWUIAdapter()
-        observe = observe_routing_reader(adapter, state, admin, "read_skill_file")
-        arguments = {"id": "route", "path": "profiles/a.md"}
-        await observe(arguments, '{"error":"PRIVATE"}')
-        await observe(arguments, '{"content":"PRIVATE","next_offset":null}')
+        await record_routing_event(adapter, state, admin, "profile_read", "failed", "agent")
+        await record_routing_event(adapter, state, admin, "profile_read", "completed", "agent")
         await record_routing_event(adapter, state, admin, "handoff", "accepted", "agent")
         await record_routing_event(adapter, state, admin, "execution", "failed", "agent")
         await record_routing_event(adapter, state, admin, "parallel_handoff", "attempted", "agent")

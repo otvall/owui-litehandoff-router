@@ -4,14 +4,14 @@ from copy import deepcopy
 
 from .registry import ids
 from .skills import (READERS, SKILL_CATALOG, manifest, prepare_skill_scope, scoped_reader,
-                     permitted_routing_paths, routing_guidance, routing_reader, skill_catalog_messages,
-                     validate_skill_catalog, observe_routing_reader)
+                     ROUTING_PROFILE_READER, routing_guidance, routing_profile_tool, skill_catalog_messages,
+                     validate_skill_catalog)
 from .capabilities import load_capabilities
 from .binding import bind_tool_context
-from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, router_projection, agent_projection
+from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, router_projection, agent_projection, current_profile_reads
 from .protocol import delegate_tool, last_user
 from .parallel import parallel_tool, ROUTING_TOOLS, downstream_data
-from .resources import ResourceScope
+from .resources import ResourceScope, check_routing_skill
 from .terminals import terminal_binding, prepare_terminal_scope, is_terminal_tool
 from .native_context import native_pairs, native_view_keys
 from .tool_history import ToolResultWindow
@@ -120,17 +120,15 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         state["base_tool_ids"] + ids(meta.get("toolIds") or []))
     skill_ids = ids(meta.get("skillIds") or []) if skills_enabled else []
     routing_skill_id = state.get("routing_skill_id", "")
-    routes = [entry for entry in state["registry"].values() if "path" in entry] if not target else []
     chat_skill_ids = []
     if skills_enabled and not target:
         skill_ids = ids(state["base_skill_ids"] + skill_ids)
         chat_skill_ids = [sid for sid in state.get("chat_skill_ids", []) if sid not in skill_ids]
-        legacy_ids = [entry["skill_id"] for entry in state["registry"].values() if "path" not in entry]
-        chat_skill_ids = [sid for sid in chat_skill_ids if sid.lower() != routing_skill_id and sid not in legacy_ids]
-        skill_ids = ids(skill_ids + legacy_ids + chat_skill_ids)
+        routing_only = set(state.get("routing_only_skill_ids", ()))
+        routing_only.update(entry["skill_id"] for entry in state["registry"].values())
+        chat_skill_ids = [sid for sid in chat_skill_ids if sid.lower() not in routing_only]
+        skill_ids = [sid for sid in ids(skill_ids + chat_skill_ids) if sid.lower() not in routing_only]
     skill_ids = [sid for sid in skill_ids if sid.lower() != routing_skill_id]
-    if skills_enabled and routes:
-        skill_ids.append(routing_skill_id)
     terminal_id = terminal_binding(model)
     chat_terminal = bool(not target and state.get("chat_terminal_id")
                          and (meta.get("capabilities") or {}).get("terminal", True))
@@ -190,7 +188,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         tools.update(terminal_tools)
         if terminal_prompt and not target:
             draft["messages"].insert(0, {"role": "system", "content": terminal_prompt})
-    collisions = (READERS | {SKILL_CATALOG}).intersection(tools)
+    collisions = (READERS | {SKILL_CATALOG, ROUTING_PROFILE_READER}).intersection(tools)
     if collisions:
         raise ValueError("Reserved Skill Tool collision: " + ", ".join(sorted(collisions)))
     native_delegate = tools.get("delegate_task")
@@ -209,6 +207,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if skills_enabled and state["registry"] and not target:
         if "lite_delegate" in tools:
             raise ValueError("Reserved delegate Tool collision: lite_delegate; remove the separate delegate Tool from base_tool_ids")
+        tools[ROUTING_PROFILE_READER] = routing_profile_tool(adapter, request, user, metadata, state)
         tools["lite_delegate"] = delegate_tool(adapter, request, user, metadata, state)
         group = state.get("parallel") or {}
         if group.get("max_tasks"):
@@ -230,11 +229,8 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
                 raise ValueError("Required builtin Skill reader unavailable: " + name)
             if name in tools:
                 raise ValueError("Reserved Skill reader collision: " + name)
-            intercept = routing_reader(adapter, resources, name, routing_skill_id, routes) if routing_skill_id else None
-            observe = (observe_routing_reader(adapter, state, user, name)
-                       if not target and state.get("routing_trace") is not None and name != "grep_skill_files" else None)
             tools[name] = await scoped_reader(adapter, builtins[name], skill_ids, owner, draft["messages"],
-                                               check_scope=resources.skill, intercept=intercept, observe=observe)
+                                               check_scope=resources.skill)
     if (state.get("native_context") or {}).get("records"):
         state["native_context_allowed"] = await adapter.native_context_policy(
             request, metadata, state, model, user)
@@ -246,15 +242,20 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         if state.get("historical_handoff_statuses") is None and hasattr(adapter, "historical_handoff_statuses"):
             state["historical_handoff_statuses"] = await adapter.historical_handoff_statuses(
                 request, metadata, state, user)
-        permitted_paths = set()
-        if routes and READERS.intersection(tools) and state.get("generation"):
-            try:
-                await adapter.routing_skill_snapshot(routing_skill_id, owner, routes[0]["skill_version_id"])
-            except Exception:
-                pass
-            else:
-                permitted_paths = await permitted_routing_paths(adapter, request, user, routes)
-        history = router_projection(state, set(tools), skill_ids, window=window, routing_paths=permitted_paths)
+        readable_profiles = set()
+        if ROUTING_PROFILE_READER in tools and state.get("generation"):
+            for agent_id in current_profile_reads(state):
+                entry = state["registry"].get(agent_id)
+                if entry is None:
+                    continue
+                try:
+                    await adapter.model(request, agent_id, user)
+                    await check_routing_skill(adapter, request, user, state["router_id"], entry)
+                except Exception:
+                    continue
+                readable_profiles.add(agent_id)
+        history = router_projection(state, set(tools), skill_ids, window=window,
+                                    readable_profiles=readable_profiles)
     systems = [m for m in draft["messages"] if m.get("role") == "system"]
     index = last_user(history)
     if target:
@@ -272,7 +273,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         raise ValueError("Reserved Tool collision: " + ", ".join(sorted(collisions)))
     draft["tools"] = [{"type": "function", "function": tool["spec"]} for tool in tools.values()]
     protected = {name: (tool["callable"], deepcopy(tool["spec"]), tool.get("tool_id"), tool.get("type"))
-                 for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names}
+                 for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names | {ROUTING_PROFILE_READER}}
     metadata["tools"] = tools
     metadata["model_id"] = model["id"]
     metadata["model"] = deepcopy(model)
@@ -322,7 +323,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         raise ValueError("Destination inlet changed protected terminal context")
     schemas = [schema.get("function") for schema in (draft.get("tools") or []) if isinstance(schema, dict)]
     terminal_found = {name for name, tool in tools.items() if isinstance(tool, dict) and is_terminal_tool(tool)}
-    reserved = {SKILL_CATALOG, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
+    reserved = {SKILL_CATALOG, ROUTING_PROFILE_READER, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
     for name in READERS | ROUTING_TOOLS | reserved | terminal_names | terminal_found:
         expected = protected.get(name)
         found = tools.get(name)

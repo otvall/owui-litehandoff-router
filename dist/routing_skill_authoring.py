@@ -380,7 +380,7 @@ class Tools:
             return authoring_json({'evidence': 'trace', **trace})
         output = [item for item in message.get('output') or [] if isinstance(item, dict)]
         results = {item.get('call_id') for item in output if item.get('type') == 'function_call_output' and item.get('status') == 'completed' and isinstance(item.get('call_id'), str)}
-        return authoring_json({'evidence': 'saved_history', 'events': [{'tool': item['name'], 'result_recorded': item.get('call_id') in results} for item in output if item.get('type') == 'function_call' and item.get('name') in ('view_skill', 'read_skill_file', 'lite_delegate', 'delegate_task') and isinstance(item.get('call_id'), str)], 'missing': ['historical_catalog', 'profile_version', 'verified_execution_outcome']})
+        return authoring_json({'evidence': 'saved_history', 'events': [{'tool': item['name'], 'result_recorded': item.get('call_id') in results} for item in output if item.get('type') == 'function_call' and item.get('name') in ('view_skill', 'read_skill_file', 'read_routing_profile', 'lite_delegate', 'delegate_task') and isinstance(item.get('call_id'), str)], 'missing': ['historical_catalog', 'profile_version', 'verified_execution_outcome']})
 
     async def resolve_routing_test_group(self, diagnostics_skill_id: str, group_id: str, routing_skill_id: str, expected_version_id: str, __user__: dict=None) -> str:
         """Resolve a diagnostic group against one reviewed routing catalog version.

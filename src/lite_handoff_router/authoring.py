@@ -238,7 +238,7 @@ class Tools:
             "evidence": "saved_history",
             "events": [{"tool": item["name"], "result_recorded": item.get("call_id") in results}
                        for item in output if item.get("type") == "function_call"
-                       and item.get("name") in ("view_skill", "read_skill_file", "lite_delegate", "delegate_task")
+                       and item.get("name") in ("view_skill", "read_skill_file", "read_routing_profile", "lite_delegate", "delegate_task")
                        and isinstance(item.get("call_id"), str)],
             "missing": ["historical_catalog", "profile_version", "verified_execution_outcome"],
         })

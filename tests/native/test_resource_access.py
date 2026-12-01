@@ -46,7 +46,7 @@ class NativeResourceAccessTest(unittest.IsolatedAsyncioTestCase):
         # Extract just the two catalogs; other native system additions may follow.
         xml = text[text.index("<routing_skills"):text.index("</available_skills>") + len("</available_skills>")]
         root = ET.fromstring("<catalogs>" + xml + "</catalogs>")
-        self.assertEqual(root.findtext("routing_skills/skill/id"), self.skill_ids[0])
+        self.assertEqual(root.findtext("routing_skills/agent/agent_id"), agent)
         self.assertEqual([s.findtext("id") for s in root.find("available_skills")], [chat_id])
         arguments = {"view_skill": {}, "read_skill_file": {"path": "data.txt"},
                      "grep_skill_files": {"pattern": "needle"}}
@@ -56,6 +56,8 @@ class NativeResourceAccessTest(unittest.IsolatedAsyncioTestCase):
                 "__user__": self.router_owner.model_dump(), "__messages__": [{"role": "user", "content": "FORGED"}]})
             value = json.loads(await refreshed[name](id=chat_id, **arguments[name]))
             self.assertNotIn("error", value, value)
+            with self.assertRaisesRegex(ValueError, "current model scope"):
+                await refreshed[name](id=self.skill_ids[0], **arguments[name])
         _, agent_tools = await prepare_model(self.adapter, self.request, body, self.one, metadata_draft(metadata),
                                                state, "test-llm", {}, target=agent)
         with self.assertRaisesRegex(ValueError, "model scope"):

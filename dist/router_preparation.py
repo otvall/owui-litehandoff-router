@@ -859,8 +859,53 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 READERS = frozenset({'view_skill', 'read_skill_file', 'grep_skill_files'})
 SKILL_CATALOG = 'list_available_skills'
+ROUTING_PROFILE_READER = 'read_routing_profile'
 
-async def scoped_reader(adapter, tool, allowed_ids, user, messages, check_scope=None, intercept=None, observe=None):
+def routing_profile_tool(adapter, request, user, metadata, state):
+
+    async def read_profile(agent_id, offset):
+        actor = await adapter.user(user.id)
+        if require(request, metadata, actor.id) is not state or state['active_agent']:
+            raise ValueError('Routing profile reader belongs to the current Router request')
+        route = state['registry'].get(agent_id) if isinstance(agent_id, str) else None
+        if route is None:
+            raise ValueError('Use an agent_id from the current routing catalog')
+        if type(offset) is not int or offset < 0:
+            raise ValueError('Use a nonnegative integer offset from next_offset')
+        try:
+            await adapter.model(request, agent_id, actor)
+            owner = await routing_owner(adapter, request, actor, state['router_id'])
+            skill_id = route['skill_id']
+            if 'path' in route:
+                snapshot = await adapter.routing_skill_snapshot(skill_id, owner, route['skill_version_id'])
+                content = routing_file_map(snapshot)[route['path']]['content']
+            else:
+                await adapter.skill(skill_id, owner)
+                snapshots = state.setdefault('separate_routing_profiles', {})
+                if skill_id not in snapshots:
+                    snapshot = await adapter.routing_skill_snapshot(skill_id, owner, require_version=False)
+                    snapshots.setdefault(skill_id, snapshot['content'])
+                content = snapshots[skill_id]
+        except Exception as error:
+            raise ValueError('Routing profile is unavailable for this agent') from error
+        if not content.strip() or offset >= len(content):
+            raise ValueError('Routing profile is empty or offset is outside the profile')
+        return await adapter.routing_profile_page(content, offset)
+
+    async def read_routing_profile(agent_id: str, offset: int=0) -> str:
+        known_id = agent_id if isinstance(agent_id, str) and agent_id in state['registry'] else None
+        try:
+            page = await read_profile(agent_id, offset)
+        except Exception:
+            if known_id is not None:
+                await record_routing_event(adapter, state, user, 'profile_read', 'failed', known_id)
+            raise
+        status = 'page' if page['next_offset'] is not None else 'completed'
+        await record_routing_event(adapter, state, user, 'profile_read', status, agent_id)
+        return json.dumps({'agent_id': agent_id, **page}, ensure_ascii=False)
+    return {'spec': {'name': ROUTING_PROFILE_READER, 'description': 'Read the routing profile for an agent in the catalog before delegating.', 'parameters': {'type': 'object', 'additionalProperties': False, 'properties': {'agent_id': {'type': 'string', 'enum': list(state['registry'])}, 'offset': {'type': 'integer', 'minimum': 0, 'default': 0, 'description': 'Use the previous next_offset to continue the same profile.'}}, 'required': ['agent_id']}}, 'callable': read_routing_profile}
+
+async def scoped_reader(adapter, tool, allowed_ids, user, messages, check_scope=None):
     allowed = frozenset(allowed_ids)
 
     async def resolve(arguments):
@@ -873,57 +918,7 @@ async def scoped_reader(adapter, tool, allowed_ids, user, messages, check_scope=
             await adapter.skill(skill_id, user)
             principal = user
         return {'__user__': (principal or user).model_dump()}
-    return await bind_tool_context(adapter, tool, messages, resolve=resolve, intercept=intercept, observe=observe)
-
-def observe_routing_reader(adapter, state, user, name):
-
-    async def observe(arguments, result):
-        routes = [entry for entry in state['registry'].values() if entry['skill_id'] == arguments.get('id') and ('path' not in entry and arguments.get('path') in (None, 'SKILL.md') or ('path' in entry and name == 'read_skill_file' and (entry['path'] == arguments.get('path'))))]
-        if not routes:
-            return
-        try:
-            value = json.loads(result) if isinstance(result, str) else result
-        except ValueError:
-            value = None
-        if not isinstance(value, dict) or value.get('error'):
-            status = 'failed'
-        else:
-            status = 'page' if value.get('next_offset') is not None else 'completed'
-        for route in routes:
-            await record_routing_event(adapter, state, user, 'profile_read', status, route['agent_id'])
-    return observe
-
-async def permitted_routing_paths(adapter, request, user, routes, path=None):
-    allowed = {ROUTING_OVERVIEW}
-    for route in routes:
-        if path is not None and path != route['path']:
-            continue
-        try:
-            await adapter.model(request, route['agent_id'], user)
-        except Exception:
-            continue
-        allowed.add(route['path'])
-    return allowed
-
-def routing_reader(adapter, resources, name, skill_id, routes):
-
-    async def read(arguments):
-        identifier = arguments.get('id')
-        if not isinstance(identifier, str) or identifier.lower() != skill_id:
-            return None
-        if identifier != skill_id or not routes or (not resources.router):
-            raise ValueError('Skill is outside the current model scope')
-        owner = await resources.authority('skill', skill_id)
-        path = arguments.get('path')
-        if path is None and name == 'read_skill_file':
-            raise ValueError('A routing file path is required')
-        allowed = await permitted_routing_paths(adapter, resources.request, resources.user, routes, path)
-        if path is not None and (not isinstance(path, str) or path not in allowed):
-            raise ValueError('Routing file is outside the current model scope')
-        snapshot = await adapter.routing_skill_snapshot(skill_id, owner, routes[0]['skill_version_id'])
-        files = {key: file for key, file in routing_file_map(snapshot).items() if key in allowed}
-        return await adapter.render_routing_read(name, arguments, snapshot['name'], files)
-    return read
+    return await bind_tool_context(adapter, tool, messages, resolve=resolve)
 
 def prepare_skill_scope(metadata, state, model_id, skill_ids):
     previous = state.get('skill_scope') or {}
@@ -940,39 +935,28 @@ def prepare_skill_scope(metadata, state, model_id, skill_ids):
     metadata['lite_skill_scope'] = {'model_id': model_id, 'skill_ids': list(skill_ids), 'request_id': state['request_id']}
 
 async def manifest(adapter, skill_ids, user, registry=None, *, chat_user=None, chat_skill_ids=()):
-    entries = []
-    routing = list((registry or {}).values())
-    routed_ids = {entry['skill_id'] for entry in routing}
-    shared_ids = {entry['skill_id'] for entry in routing if 'path' in entry}
-    skills = {}
+    routes, available = (ET.Element('routing_skills'), ET.Element('available_skills'))
+    for route in (registry or {}).values():
+        item = ET.SubElement(routes, 'agent')
+        ET.SubElement(item, 'agent_id').text = route['agent_id']
+        ET.SubElement(item, 'agent_name').text = route.get('agent_name') or route['agent_id']
+        ET.SubElement(item, 'description').text = route.get('description') or ''
+    routing_ids = {route['skill_id'] for route in (registry or {}).values()}
     for skill_id in skill_ids:
-        if skill_id in shared_ids:
+        if skill_id in routing_ids:
             continue
         skill = await adapter.skill(skill_id, chat_user if skill_id in chat_skill_ids else user)
-        skills[skill_id] = skill
-        if skill_id in routed_ids:
-            continue
-        entry = {'id': skill_id, 'name': skill['name'], 'description': skill.get('description') or ''}
-        entries.append(entry)
-    for route in routing:
-        skill = route if 'path' in route else skills[route['skill_id']]
-        entry = {'id': route['skill_id'], 'agent_id': route['agent_id'], 'agent_name': route.get('agent_name') or route['agent_id'], 'name': skill['name'], 'description': skill.get('description') or ''}
-        if 'path' in route:
-            entry['path'] = route['path']
-        entries.append(entry)
-    routes, available = (ET.Element('routing_skills'), ET.Element('available_skills'))
-    for entry in entries:
-        item = ET.SubElement(routes if 'agent_id' in entry else available, 'skill')
-        for key in ('id', 'agent_id', 'agent_name', 'name', 'description', 'path'):
-            if key in entry:
-                ET.SubElement(item, key).text = entry[key]
+        item = ET.SubElement(available, 'skill')
+        ET.SubElement(item, 'id').text = skill_id
+        ET.SubElement(item, 'name').text = skill['name']
+        ET.SubElement(item, 'description').text = skill.get('description') or ''
     catalogs = [routes, available] if registry is not None else [available]
     for catalog in catalogs:
         ET.indent(catalog, space='  ')
     return '\n'.join((ET.tostring(catalog, encoding='unicode') for catalog in catalogs))
 
 def routing_guidance():
-    return 'The server-provided list_available_skills result contains the current routing catalog. It is preloaded context; do not call list_available_skills. Catalog metadata does not establish that you read a routing Skill.\nWhen asked about your capabilities (for example, "что ты можешь", "что ты умеешь", or "which agents are available"), answer directly in the user\'s language and list all available agents by agent_name from the current manifest. Use descriptions to briefly explain their capabilities; name is the routing Skill name, not the agent name. Do not delegate merely to describe capabilities. Only list agents from this manifest; if none have agent_id, explicitly say that no agents are currently available.\nBefore lite_delegate or any delegate_task assignment, read that agent\'s complete routing profile in the current request. If the catalog entry has a path, call read_skill_file(id=id, path=path) with both values from that entry. Follow next_offset until it is null. The shared SKILL.md, a file listing, search results, and another agent\'s profile do not satisfy this requirement. If the entry has no path, use view_skill(id=id) and read any remaining SKILL.md pages. If reading fails, report the limitation and do not delegate to that agent. Use the exact agent_id from the same entry in lite_delegate or delegate_task.'
+    return 'The server-provided list_available_skills result contains the current routing catalog. It is preloaded context; do not call list_available_skills. Catalog metadata does not establish that you read a routing Skill.\nWhen asked about your capabilities (for example, "что ты можешь", "что ты умеешь", or "which agents are available"), answer directly in the user\'s language and list all available agents by agent_name from the current manifest. Use descriptions to briefly explain their capabilities. Do not delegate merely to describe capabilities. Only list agents from this manifest; if none have agent_id, explicitly say that no agents are currently available.\nBefore lite_delegate or any delegate_task assignment, read that agent\'s complete routing profile in the current request with read_routing_profile(agent_id=...). Follow next_offset with the same agent_id until it is null. Reuse a profile already read in this request. If reading fails, report the limitation and do not delegate to that agent. Use the exact agent_id from the same entry in lite_delegate or delegate_task.'
 
 def skill_catalog_messages(state, model_id, content):
     identifiers = state.setdefault('skill_catalog_ids', {})
@@ -1228,7 +1212,10 @@ def reconstruct(messages, selected, *, images=False, positions=None, assistant_c
             output.append(deepcopy(message))
     return output
 
-def router_projection(state, tool_names, skill_ids, *, window=None, routing_paths=()):
+def current_profile_reads(state):
+    return {agent_id for call in state['audit'] if call.get('name') == ROUTING_PROFILE_READER and call.get('executor') == {'kind': 'router'} and isinstance((agent_id := object_value(call.get('arguments')).get('agent_id')), str)}
+
+def router_projection(state, tool_names, skill_ids, *, window=None, readable_profiles=()):
     messages = state['source']
     boundary = state.get('user_boundary', last_user(messages))
     exchanges = analyze(messages, current_boundary=boundary, audit=state.get('audit', []))
@@ -1254,23 +1241,18 @@ def router_projection(state, tool_names, skill_ids, *, window=None, routing_path
         content = messages[exchange.result_index].get('content')
         destination = by_turn.get(exchange.turn)
         belongs = destination is not None and exchange.executor == {'kind': 'agent', 'agent_id': destination[1]['agent_id']}
-        if name in READERS:
+        if name == ROUTING_PROFILE_READER:
+            agent_id = object_value(call['function'].get('arguments')).get('agent_id')
+            if exchange.batch > boundary and exchange.executor.get('kind') == 'router':
+                if isinstance(agent_id, str) and agent_id in readable_profiles or result_status(content) == 'error':
+                    selected.append(exchange)
+                continue
+            route_stubs[exchange.batch, exchange.call_index] = json.dumps({'agent_id': agent_id} if isinstance(agent_id, str) else {})
+            overrides[exchange.result_index] = {'tool': name, 'agent_id': agent_id if isinstance(agent_id, str) else None, 'status': result_status(content)}
+        elif name in READERS:
             arguments = object_value(call.get('function', {}).get('arguments'))
             skill_id = arguments.get('id')
             shared = bool(state.get('routing_skill_id')) and isinstance(skill_id, str) and (skill_id.lower() == state['routing_skill_id'])
-            if shared and exchange.batch > boundary:
-                path = None if name == 'view_skill' else arguments.get('path')
-                if path is None:
-                    allowed = bool(routing_paths) and all((entry.get('path') in routing_paths for entry in state['registry'].values()))
-                else:
-                    allowed = isinstance(path, str) and path in routing_paths
-                if not allowed:
-                    if result_status(content) != 'error':
-                        continue
-                    selected.append(exchange)
-                    route_stubs[exchange.batch, exchange.call_index] = json.dumps({'id': skill_id})
-                    overrides[exchange.result_index] = {'error': 'Routing profile is outside the current scope'}
-                    continue
             if exchange.batch > boundary and exchange.executor.get('kind') == 'router' and (name in tool_names) and skill_is_current(messages, exchange, skill_ids):
                 selected.append(exchange)
                 continue
@@ -1437,7 +1419,7 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
     messages = state['source']
     events, moved = ([], [])
     reply = None
-    excluded = READERS | NATIVE_CONTEXT_NAMES | {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, 'lite_delegate', 'delegate_task'}
+    excluded = READERS | NATIVE_CONTEXT_NAMES | {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, 'lite_delegate', 'delegate_task'}
     for i in range(handoff.batch, end):
         message = messages[i]
         if message.get('role') != 'assistant':
@@ -1488,7 +1470,7 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
             continue
         previous = next((i for i in range(index - 1, -1, -1) if messages[i].get('role') == 'assistant'), -1)
         group = [e for e in exchanges if e.batch == previous and e.result_index < index]
-        if any((e.result_index in selected_results for e in group)) and all((e.result_index in selected_results or exchange_name(messages, e) in READERS | {'lite_delegate'} for e in group)):
+        if any((e.result_index in selected_results for e in group)) and all((e.result_index in selected_results or exchange_name(messages, e) in READERS | {'lite_delegate', ROUTING_PROFILE_READER} for e in group)):
             image_indices.add(index)
     positions = {}
     assistant_content, historical_turns = agent_dialogue(state, agent_id, exchanges, boundary)
@@ -1502,7 +1484,7 @@ def historical_origins(state, selected, positions, boundary):
 
 def ordinary_exchange(state, exchange):
     messages = state['source']
-    return exchange_name(messages, exchange) not in READERS | {'lite_delegate'} and (not native_record(state, messages[exchange.batch]['tool_calls'][exchange.call_index], messages[exchange.result_index]))
+    return exchange_name(messages, exchange) not in READERS | {'lite_delegate', ROUTING_PROFILE_READER} and (not native_record(state, messages[exchange.batch]['tool_calls'][exchange.call_index], messages[exchange.result_index]))
 
 # Source: prompt_usage
 """Track the last prompt sample per executor and model on the active branch."""
@@ -1945,33 +1927,20 @@ class OWUIAdapter:
             raise ValueError(f'Skill "{skill_id}" is inactive')
         return as_dict(skill)
 
-    async def routing_skill_snapshot(self, skill_id, user, version_id=None):
+    async def routing_skill_snapshot(self, skill_id, user, version_id=None, *, require_version=True):
         from open_webui.models.skills import get_skill_snapshot
         from open_webui.routers.skills import authorized_skill
         skill = await authorized_skill(skill_id, user)
-        if not skill.is_active or not skill.version_id:
+        if not skill.is_active or (require_version and (not skill.version_id)):
             raise ValueError('Routing Skill is inactive or has no saved version')
         version_id = version_id or skill.version_id
         return {**await get_skill_snapshot(skill, version_id), 'version_id': version_id}
 
-    async def render_routing_read(self, name, arguments, skill_name, files):
-        from open_webui.utils.skill_files import file_summaries, grep_skill_content, skill_content_page, skill_overview
-        if name == 'view_skill':
-            overview = await skill_overview(files['SKILL.md']['content'], file_summaries(list(files.values())))
-            result = {'id': arguments['id'], 'name': skill_name, **overview}
-        elif name == 'read_skill_file':
-            path = arguments['path']
-            if path not in files:
-                raise ValueError('Routing profile is unavailable in the prepared version')
-            page = await skill_content_page(files[path]['content'], arguments['offset'], arguments['max_chars'])
-            result = {'path': path, **page}
-        else:
-            path = arguments.get('path')
-            if path is not None and path not in files:
-                raise ValueError('Routing profile is unavailable in the prepared version')
-            selected = [files[path]] if path is not None else list(files.values())
-            return await asyncio.to_thread(grep_skill_content, selected, arguments['pattern'], arguments['case_insensitive'], arguments['max_results'])
-        return json.dumps(result, ensure_ascii=False)
+    async def routing_profile_page(self, content, offset):
+        from open_webui.models.config import Config
+        from open_webui.utils.skill_files import SKILL_CONTENT_MAX_CHARS, skill_content_page
+        limit = await Config.get('skills.content_max_chars') or SKILL_CONTENT_MAX_CHARS
+        return await skill_content_page(content, offset, limit, limit=limit)
 
     async def owner(self, model):
         identifier = (model.get('info') or {}).get('user_id')
@@ -2892,6 +2861,7 @@ class Filter:
         registry, diagnostics, source = await self.inspect_routing_catalog(__request__, user, body['model'], self.valves)
         chat_skill_ids = await adapter.chat_skill_ids(body)
         state = begin(__request__, body, metadata, user.id, registry, diagnostics, ids(self.valves.base_tool_ids), ids(self.valves.base_skill_ids), max_parallel_tasks=self.valves.max_parallel_tasks, parallel_timeout_seconds=self.valves.parallel_timeout_seconds, context_policy=self.valves.model_dump(include=set(ContextPolicy.model_fields)), chat_skill_ids=chat_skill_ids, routing_skill_id=source.get('skill_id') or '')
+        state['routing_only_skill_ids'] = [source['skill_id']] if source.get('skill_id') else [sid.lower() for sid in AGENTS.values()]
         state['routing_trace'] = {'router_id': body['model'], 'request_id': state['request_id'], 'source': source, 'candidates': [{key: entry[key] for key in ('agent_id', 'skill_id', 'path', 'skill_version_id') if key in entry} for entry in registry.values()], 'events': []}
         await record_routing_event(adapter, state, user)
         return body

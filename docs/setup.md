@@ -162,7 +162,7 @@ AGENTS: dict[str, str] = {
 В `base_skill_ids` этот routing Skill добавлять не нужно. Router получит его
 из персонального каталога. Полезная инструкция в системном промпте Router:
 «Отвечай на общие вопросы самостоятельно. Для профильной задачи прочитай
-подходящий routing Skill и вызови lite_delegate с его точным agent_id».
+профиль через read_routing_profile и вызови lite_delegate с тем же agent_id».
 
 ## Параллельные задания
 
@@ -181,7 +181,7 @@ Valves используют штатное преобразование Pydantic
 
 Оба управляющих Tools встроены в Pipe, используют один персональный реестр
 и регистрируются для native middleware автоматически. Карточка Router может
-иметь пустые Tools/Skills. Имена `delegate_task` и `lite_delegate` зарезервированы; не подключайте одноимённые рабочие Tools.
+иметь пустые Tools/Skills. Имена `read_routing_profile`, `delegate_task` и `lite_delegate` зарезервированы; не подключайте одноимённые рабочие Tools.
 
 Пример двух Tool calls одной генерации Router:
 
@@ -486,7 +486,7 @@ Pipe записывает фактические входные токены и�
 
 Независимо от N Router использует одно API-сообщение `system` с промптом
 и правилами. Каталоги передаются в одном служебном Tool result
-`list_available_skills`: `routing_skills` с дочерними `id`, `agent_id`, `agent_name`, `name`, `description`,
+`list_available_skills`: `routing_skills` с записями `agent` и полями `agent_id`, `agent_name`, `description`,
 затем `available_skills` с дочерними `id`, `name`, `description` — как в OWUI.
 `skill` не содержит атрибутов, оба блока сохраняются даже пустыми.
 Каталог не расходует N, не дублируется в system и не создаёт callable/schema
@@ -504,7 +504,7 @@ Chat-only Skills читаются от пользователя, без owner fa
 ## Проверка первого сценария
 
 1. Задайте общий вопрос: отвечает Router без отдельного классификатора.
-2. Задайте вопрос профиля A: Router читает `route-a` и вызывает
+2. Задайте вопрос профиля A: Router вызывает `read_routing_profile(agent_id="agent-a")`, затем
    `lite_delegate(agent_id="agent-a")`.
 3. Агент выполняет свой локальный Tool, получает результат и отвечает в том же
    чате и том же сообщении. Router после него не пересказывает ответ.
@@ -565,3 +565,7 @@ handoff блокируется, даже если первая группа ус
 и причину отсутствия остальных. Некорректные follow-up вызовы учитываются по
 серверному аудиту, даже если native dispatch не вошёл в callable. Новое
 пользовательское сообщение начинает свежий цикл без прежнего отказа.
+
+При переходе на `read_routing_profile` обновите обе Functions и системный промпт
+Router согласованным комплектом. Существующие профили и `agents.json` можно
+использовать на месте.

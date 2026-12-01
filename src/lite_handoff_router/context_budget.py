@@ -8,12 +8,12 @@ from .context_policy import CONTEXT_MIN_RESPONSE_TOKENS, CONTEXT_SAFETY_MARGIN_T
 from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN
 from .native_context import NATIVE_CONTEXT_NAMES, native_record
 from .protocol import AGENT_HISTORY_HEADING, SHARED_SUMMARY_PREFIX, completed_pairs, last_user, object_value
-from .skills import READERS
+from .skills import READERS, ROUTING_PROFILE_READER
 from .tool_history import result_status
 
 MEDIA_PARTS = {"image_url", "input_image", "video_url", "audio_url", "input_audio", "file", "input_file"}
 TOOL_BUDGET_EXCLUSIONS = READERS | NATIVE_CONTEXT_NAMES | {
-    CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, "lite_delegate", "lite_parallel", "delegate_task",
+    CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, ROUTING_PROFILE_READER, "lite_delegate", "lite_parallel", "delegate_task",
 }
 TOOL_BUDGET_EXCERPT_CHARS = 1024
 TOOL_BUDGET_NOTICE = "[Tool result shortened to fit the context window"

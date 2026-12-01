@@ -161,13 +161,14 @@ class Tools:
                 name, args = "delegate_task", self.assignments[0]
             elif getattr(self, "final_handoff", False):
                 name, args = "lite_delegate", {"agent_id": self.agent}
-        elif payload["model"] == self.agent:
+        elif payload["model"] in (self.agent, getattr(self, "other_agent", None)):
             question = next(m["content"] for m in messages if m["role"] == "user")
             if "OVERFLOW_ASSIGNMENT" in question:
                 return JSONResponse({"error": {"message": "Worker context length exceeded"}}, status_code=400)
             if not results:
-                name, args = "view_skill", {"id": self.skill}
-            elif len(results) == 1:
+                working_skill = self.skill if payload["model"] == self.agent else self.other_skill
+                name, args = "view_skill", {"id": working_skill}
+            elif len(results) == 1 and payload["model"] == self.agent:
                 name = "worker_lookup"
             else:
                 answer = "ONE_FORECAST: " + question
@@ -202,7 +203,12 @@ class Tools:
         owner = self.user
         alice, bob = [await Auths.insert_new_auth(f"{name}-{suffix}@example.test", "unused-test-password",
                                                   name, role="user") for name in ("alice", "bob")]
-        row = await Models.insert_new_model(ModelForm(id=other, name=other, params={}, meta={}), owner.id)
+        self.other_agent, self.other_skill = other, "second-working-" + suffix
+        await Skills.insert_new_skill(owner.id, SkillForm(
+            id=self.other_skill, name="Second work skill", content="SECOND_WORK_INSTRUCTIONS"))
+        row = await Models.insert_new_model(ModelForm(
+            id=other, name=other, base_model_id=self.agent_base,
+            params={}, meta={"skillIds": [self.other_skill]}), owner.id)
         self.app.state.MODELS[other] = {"id": other, "owned_by": "openai", "info": row.model_dump()}
         base_ids = {self.app.state.MODELS[self.router]["info"]["base_model_id"], self.router_llm, self.agent_base}
         for identifier in base_ids:
@@ -225,18 +231,18 @@ class Tools:
         def assert_catalog(payload, target, profile, other_profile):
             catalog = catalog_result(payload["messages"])
             self.assertIn(f"<agent_id>{target}</agent_id>", catalog)
-            self.assertIn(f"<path>{profile}</path>", catalog)
+            self.assertNotIn(profile, catalog)
             self.assertNotIn(other_profile, catalog)
             self.assertNotIn("agents.json", catalog)
             for schema in payload["tools"]:
-                if schema["function"]["name"] in ("lite_delegate", "delegate_task"):
+                if schema["function"]["name"] in ("lite_delegate", "delegate_task", "read_routing_profile"):
                     self.assertEqual(schema["function"]["parameters"]["properties"]["agent_id"]["enum"], [target])
 
         def run_first(payload):
             assert_catalog(payload, self.agent, path, private_path)
             results = work_results(payload["messages"])
             if not results:
-                return "read_skill_file", {"id": shared, "path": path}
+                return "read_routing_profile", {"agent_id": self.agent, "path": private_path}
             self.assertIn("FIRST_PROFILE_BODY", str(results))
             if flow == "parallel" and len(results) == 1:
                 return "delegate_task", self.assignments[0]
@@ -268,6 +274,37 @@ class Tools:
                 self.assertNotIn("FIRST_PROFILE_BODY", str(payload["messages"]))
                 self.assertNotIn(path, str(payload["messages"]))
 
+        await AccessGrants.grant_access("model", other, "user", alice.id, "read")
+        self.assignments = [{"agent_id": identifier, "task": "Check " + identifier}
+                            for identifier in (self.agent, other)]
+
+        def run_two(payload):
+            catalog = catalog_result(payload["messages"])
+            for assignment in self.assignments:
+                self.assertIn(f'<agent_id>{assignment["agent_id"]}</agent_id>', catalog)
+            results = work_results(payload["messages"])
+            if len(results) < 2:
+                return "read_routing_profile", {"agent_id": self.assignments[len(results)]["agent_id"]}
+            if len(results) == 2:
+                return "delegate_task", self.assignments[0]
+            return None, {}
+
+        self.routing_plan = run_two
+        start = len(self.seen)
+        both = await run(alice, "Run both working agents")
+        self.assertEqual(both["parallel"]["status"], "completed", both["parallel"]["results"])
+        self.assertEqual({result["agent_id"] for result in both["parallel"]["results"]}, {self.agent, other})
+        for target, own_skill, foreign_skill in (
+            (self.agent, self.skill, self.other_skill), (other, self.other_skill, self.skill),
+        ):
+            payloads = [payload for payload in self.seen[start:] if payload["model"] == target]
+            self.assertTrue(payloads)
+            for payload in payloads:
+                catalog = catalog_result(payload["messages"])
+                self.assertIn(own_skill, catalog)
+                self.assertNotIn(foreign_skill, catalog)
+                self.assertNotIn("routing_skills", catalog)
+
         await Skills.update_skill_by_id(shared, {
             "operations": [{"op": "put", "path": "agents.json", "content": "{"}],
             "expected_version_id": folder.version_id,
@@ -287,10 +324,10 @@ class Tools:
 
         def legacy(payload):
             catalog = catalog_result(payload["messages"])
-            self.assertIn(f"<id>{self.route}</id>", catalog)
+            self.assertIn(f"<agent_id>{self.agent}</agent_id>", catalog)
             self.assertNotIn("<path>", catalog)
             if not work_results(payload["messages"]):
-                return "view_skill", {"id": self.route}
+                return "read_routing_profile", {"agent_id": self.agent}
             return "lite_delegate", {"agent_id": self.agent}
 
         self.routing_plan = legacy

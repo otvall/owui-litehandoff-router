@@ -224,7 +224,7 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("<routing_skills", payload["messages"][0]["content"])
             catalog = catalog_result(payload["messages"])
             self.assertIn("<routing_skills>", catalog)
-            self.assertIn("<id>" + skill_id + "</id>", catalog)
+            self.assertIn("<agent_id>" + agent_id + "</agent_id>", catalog)
             self.assertIn("<available_skills>", catalog)
             self.assertIn("<id>" + chat_skill_id + "</id>", catalog)
         self.assertTrue(all(chat_skill_id not in str(p["messages"]) for p in seen[2:]))
