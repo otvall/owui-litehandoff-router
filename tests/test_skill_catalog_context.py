@@ -180,7 +180,11 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(messages[question + 1:question + 3], first["messages"][-2:])
                     self.assertEqual(catalog_ids(messages), catalog_ids(first["messages"]))
                     self.assertEqual(catalog_result(messages), catalog_result(first["messages"]))
-                    self.assertEqual(messages[question + 3:], state["source"][-2 * generation:])
+                    expected = [
+                        {**message, "content": None} if message.get("tool_calls") else message
+                        for message in state["source"][-2 * generation:]
+                    ]
+                    self.assertEqual(messages[question + 3:], expected)
 
     async def test_disabled_builtin_skills_do_not_break_model_preparation(self):
         for target, worker in ((None, False), ("a", False), ("a", True)):

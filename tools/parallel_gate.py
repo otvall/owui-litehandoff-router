@@ -159,10 +159,12 @@ def setup():
             'params': {'system': prompt, 'temperature': temperature, 'function_calling': 'native'},
             'meta': meta, 'access_grants': grant})
     config = state['openai']
-    urls = [*config['OPENAI_API_BASE_URLS'], 'http://127.0.0.1:8768/v1']
+    provider = os.environ.get('PGATE_PROVIDER_URL', 'http://127.0.0.1:8768/v1')
+    urls = [*config['OPENAI_API_BASE_URLS'], provider]
     assert all(url.startswith('http://127.0.0.1:') for url in urls)
     api('/openai/config/update', {**config, 'OPENAI_API_BASE_URLS': urls,
-                                'OPENAI_API_KEYS': [*config['OPENAI_API_KEYS'], 'local-gate']})
+                                'OPENAI_API_KEYS': [*config['OPENAI_API_KEYS'],
+                                                    os.environ.get('PGATE_PROVIDER_KEY', 'local-gate')]})
     api('/api/v1/configs/import', {'config': {'subagents.enable': True, 'subagents.max_concurrent': 4,
         'subagents.max_output': 100, 'subagents.max_iterations': 20, 'chat.context_compaction.enable': False}})
     connections = [c for c in state['servers']['TOOL_SERVER_CONNECTIONS']
@@ -174,7 +176,7 @@ def setup():
             'info': {'id': 'pgate_' + letter, 'name': 'Parallel Gate MCP ' + letter.upper()}})
     api('/api/v1/configs/tool_servers', {'TOOL_SERVER_CONNECTIONS': connections})
     print(json.dumps({'configured': True, 'owui': api('/api/version')['version'], 'user_id': state['user']['id'],
-                      'provider': 'loopback:8768', 'fixtures': ['agent-a-pgate', 'agent-b-pgate', 'other-pgate']}))
+                      'provider': provider, 'fixtures': ['agent-a-pgate', 'agent-b-pgate', 'other-pgate']}))
 
 
 def install():
@@ -284,7 +286,8 @@ def verify():
 
 
 def children(parent):
-    with sqlite3.connect('file:/app/backend/data/webui.db?mode=ro', uri=True) as db:
+    database = Path(os.environ.get('DATA_DIR', '/app/backend/data')) / 'webui.db'
+    with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
         rows = db.execute("SELECT id FROM chat WHERE json_extract(meta, '$.internal')=1 "
                           "AND json_extract(meta, '$.parent_chat_id')=?", (parent,)).fetchall()
     return [row[0] for row in rows]

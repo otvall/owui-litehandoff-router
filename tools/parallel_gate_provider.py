@@ -24,6 +24,14 @@ async def models():
 @app.post('/v1/chat/completions')
 async def completion(request: Request):
     body = await request.json()
+    if 'retry context' in str(body):
+        assistant = [msg for msg in body.get('messages', [])
+                     if msg.get('role') == 'assistant' and msg.get('tool_calls')]
+        retry_tool_only = any(msg.get('content') is None and any(
+            call['function']['name'] == 'make_presentation' for call in msg['tool_calls']
+        ) for msg in assistant)
+        if retry_tool_only:
+            (ROOT / 'tool-only-null-observed').touch()
     model = body['model']
     if model == 'pgate-router':
         return router_reply(body)
@@ -42,7 +50,7 @@ async def completion(request: Request):
     names = {t['function']['name'] for t in body.get('tools', [])}
     assert not {'lite_delegate', 'lite_parallel', 'delegate_task'} & names
     own = 'work-' + letter + '-pgate'
-    assert own in systems and 'work-' + other + '-pgate' not in systems
+    assert own in str(messages) and 'work-' + other + '-pgate' not in str(messages)
     # Denied foreign Skill reads are correctly removed from the agent projection.
     # Advance the scripted provider independently of that filtered history.
     question = str(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
@@ -97,10 +105,17 @@ def router_reply(body):
         return stream_reply(body['model'], {'role': 'assistant', 'content': 'General answer after parallel work'}, 'stop')
     calls = {c['id']: c['function']['name'] for m in messages for c in m.get('tool_calls', [])}
     results = {calls.get(m.get('tool_call_id')): m['content'] for m in messages if m['role'] == 'tool'}
+    routing_read = 'read_routing_profile' if 'read_routing_profile' in names else 'view_skill'
+
+    def read_route(letter):
+        args = ({'agent_id': 'agent-' + letter + '-pgate'} if routing_read == 'read_routing_profile'
+                else {'id': 'route-' + letter + '-pgate'})
+        return tool_reply(body['model'], routing_read, args)
+
     if 'handoff a' in question or 'handoff b' in question:
         letter='b' if 'handoff b' in question else 'a'
-        if 'view_skill' not in results:
-            return tool_reply(body['model'],'view_skill',{'id':'route-'+letter+'-pgate'})
+        if routing_read not in results:
+            return read_route(letter)
         return tool_reply(body['model'],'lite_delegate',{'agent_id':'agent-'+letter+'-pgate'})
     completed = [json.loads(m['content']) for m in messages
                  if m.get('role') == 'tool' and calls.get(m.get('tool_call_id')) == 'delegate_task']
@@ -111,8 +126,8 @@ def router_reply(body):
         return tool_reply(body['model'], 'lite_delegate', {'agent_id': 'agent-c-pgate'})
     if 'delegate_task' not in names:
         return stream_reply(body['model'], {'role': 'assistant', 'content': 'Parallel capability unavailable'}, 'stop')
-    if 'view_skill' not in results:
-        return tool_reply(body['model'], 'view_skill', {'id': 'route-a-pgate'})
+    if routing_read not in results:
+        return read_route('a')
     permitted = names['delegate_task']['parameters']['properties']['agent_id']['enum']
     second = 'agent-b-pgate' if 'agent-b-pgate' in permitted else 'agent-a-pgate'
     assignments = [{'agent_id': agent, 'task': 'Forecast ' + str(i) + '. ' + question}
@@ -138,8 +153,19 @@ def presentation_reply(body):
     assert not {'lite_delegate', 'lite_parallel', 'profile_lookup'} & {
         c['function']['name'] for m in messages for c in m.get('tool_calls', [])}
     assert 'OWN_WORKING_A' not in str(messages) and 'OWN_WORKING_B' not in str(messages)
-    if not any(m['role'] == 'tool' for m in messages):
+    presentation_calls = {call['id'] for message in messages for call in message.get('tool_calls') or []
+                          if call['function']['name'] == 'make_presentation'}
+    presentation_result = next((message for message in messages if message.get('tool_call_id') in presentation_calls), None)
+    if presentation_result is None:
         return tool_reply(body['model'], 'make_presentation', {})
+    if 'retry context' in str(messages):
+        content = presentation_result.get('content') or ''
+        if len(content) > 10000:
+            from fastapi.responses import JSONResponse
+            return JSONResponse({'error': {'message': 'Context length exceeded', 'code': 'context_length_exceeded',
+                                           'type': 'invalid_request_error'}}, status_code=400)
+        assert 'Tool result shortened' in content
+        (ROOT / 'context-retry-observed').touch()
     return stream_reply(body['model'], {'role': 'assistant', 'content': 'Presentation ready from both complete forecasts.'}, 'stop')
 
 

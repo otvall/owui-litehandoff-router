@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import ExitStack
+from inspect import signature
 import json
 import socket
 from pathlib import Path
@@ -55,7 +56,7 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
                 if self.server_task.done(): self.server_task.result()
                 await asyncio.sleep(.01)
         self.app=FastAPI(); self.app.state.redis=None
-        self.app.state.oauth_client_manager=SimpleNamespace(get_oauth_token=AsyncMock(side_effect=lambda uid,sid:{'access_token':'oauth-'+uid}))
+        self.app.state.oauth_client_manager=SimpleNamespace(get_oauth_token=AsyncMock(side_effect=lambda uid,sid,**kwargs:{'access_token':'oauth-'+uid}))
         self.sid='native-'+uuid4().hex[:10]
         self.connection={'type':'mcp','info':{'id':self.sid},'url':f'http://127.0.0.1:{self.port}/mcp',
             'auth_type':'session','headers':{'X-Actor':'{{USER_ID}}'},'config':{'enable':True,
@@ -115,7 +116,7 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_actors_auth_filters_repeat_calls_and_real_disconnect(self):
         from open_webui.models.config import Config
-        for auth in ('session','system_oauth','oauth_2.1'):
+        for auth in ('session','system_oauth','oauth_2.1','oauth_2.1_static'):
             self.connection['auth_type']=auth; await Config.upsert({'tool_server.connections':[self.connection]})
             async def run(actor):
                 with self.assertRaisesRegex(ValueError,'denied'): await self.adapter.mcp_access(self.sid,actor)
@@ -124,12 +125,47 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
                     result=await session.call('identity',{'value':value})
                     self.assertIn(actor.id,str(result))
                 await session.close()
-                prefix={'session':'session-','system_oauth':'system-','oauth_2.1':'oauth-'}[auth]
+                prefix={'session':'session-','system_oauth':'system-',
+                        'oauth_2.1':'oauth-','oauth_2.1_static':'oauth-'}[auth]
                 calls=[c for c in self.seen if c['actor']==actor.id][-2:]
                 self.assertEqual(len(calls),2)
                 self.assertTrue(all(c['auth']=='Bearer '+prefix+actor.id for c in calls))
                 self.assertTrue(session.task.done())
             await asyncio.gather(run(self.one),run(self.two))
+
+    async def test_user_oauth_401_refresh_reuses_only_the_actor(self):
+        from open_webui.models.config import Config
+
+        if 'refresh' not in signature(self.oauth_module.build_tool_server_headers).parameters:
+            self.assertTrue(callable(self.client_module.OAuthTokenAuth))
+            return  # The 0.13.3 transport does not request a forced refresh.
+        from httpx2 import AsyncClient, MockTransport, Response
+
+        manager = self.app.state.oauth_client_manager
+        manager.get_oauth_token = AsyncMock(side_effect=lambda uid, sid, force_refresh=False: {
+            'access_token': ('fresh-' if force_refresh else 'expired-') + uid})
+        for kind in ('oauth_2.1', 'oauth_2.1_static'):
+            self.connection['auth_type'] = kind
+            await Config.upsert({'tool_server.connections': [self.connection]})
+            attempts = []
+
+            def respond(request):
+                attempts.append(request.headers.get('authorization'))
+                return Response(401 if len(attempts) == 1 else 200)
+
+            async def verify_client(*, auth, **kwargs):
+                async with AsyncClient(transport=MockTransport(respond), auth=auth) as client:
+                    response = await client.get('http://fixture/mcp')
+                    self.assertEqual(response.status_code, 200)
+
+            fake = SimpleNamespace(connect=verify_client, list_tool_specs=AsyncMock(return_value=[]),
+                                   disconnect=AsyncMock())
+            with patch.object(self.client_module, 'MCPClient', return_value=fake):
+                await self.adapter.connect_mcp(self.request(self.one), self.sid, self.owner,
+                                               {'__user__': self.one.model_dump()})
+            self.assertEqual(attempts, ['Bearer expired-' + self.one.id, 'Bearer fresh-' + self.one.id])
+        self.assertTrue(all(call.args == (self.one.id, 'mcp:' + self.sid) for call in manager.get_oauth_token.call_args_list))
+        self.assertEqual(sum(call.kwargs.get('force_refresh', False) for call in manager.get_oauth_token.call_args_list), 2)
 
     async def test_stop_and_preparation_error_close_owned_session_without_replay(self):
         session=await self.open(self.one)

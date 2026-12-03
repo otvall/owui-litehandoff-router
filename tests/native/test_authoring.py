@@ -200,6 +200,15 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
             await self.tools.render_routing_skill(self.profile(), __user__=actor)
         result = json.loads(await self.tools.inspect_agent_model(self.model_id, __user__=self.writer.model_dump()))
         self.assertEqual(result["system_prompt"], "SECRET_AGENT_PROMPT")
+        self.assertFalse(result["terminal_configured"])
+        from open_webui.models.models import Models, ModelForm
+
+        for binding, expected in (("analysis-machine", True), (None, False)):
+            await Models.update_model_by_id(self.model_id, ModelForm(
+                id=self.model_id, name=self.model_id, params={"system": "SECRET_AGENT_PROMPT"},
+                meta={"machineId": binding, "terminalId": "previous"}), user_id=self.owner.id)
+            updated = json.loads(await self.tools.inspect_agent_model(self.model_id, __user__=self.writer.model_dump()))
+            self.assertEqual(updated["terminal_configured"], expected)
         await AccessGrants.revoke_access("model", self.model_id, "user", self.writer.id, "write")
         with self.assertRaises(Exception):
             await self.tools.inspect_agent_model(self.model_id, __user__=self.writer.model_dump())

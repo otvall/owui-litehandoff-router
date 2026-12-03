@@ -70,6 +70,8 @@ async def prepare_worker(adapter, request, body, metadata, user):
     if not entry or entry["user_id"] != user.id:
         raise ValueError("Unknown or expired parallel execution ticket")
     identity = (metadata.get("chat_id"), metadata.get("message_id"))
+    if entry.get("created") is not None and entry["created"] != identity:
+        raise ValueError("Parallel ticket does not match the created child")
     child = await adapter.child(identity[0], user)
     meta = (child or {}).get("meta") or {}
     if (not child or child["user_id"] != user.id or meta.get("internal") is not True
@@ -124,6 +126,9 @@ async def finish_cleanup(awaitable):
 async def find_unbound_child(adapter, request, user, entry):
     if entry.get("child"):
         return
+    if entry.get("created"):
+        entry["child"] = entry["created"]
+        return
     for child_id in await adapter.children(entry["parent_chat_id"], user):
         child = await adapter.child(child_id, user)
         if (child or {}).get("meta", {}).get("parent_message_id") != entry["parent_message_id"]:
@@ -150,6 +155,8 @@ def saved_text(message):
 async def collect_result(adapter, user, entry, native_result):
     result = {"agent_id": entry["agent_id"], "task": entry["task"], "status": "failed",
               "result": "", "files": []}
+    if isinstance(native_result, dict) and native_result.get("status") == "cancelled":
+        return {**result, "status": "cancelled", "error": "Sub-agent cancelled"}
     if not entry.get("child"):
         result["error"] = "Native execution did not create a bound child chat: " + str(native_result)
         return result
@@ -185,12 +192,13 @@ def worker_runtime(adapter, request, user, metadata, state, events):
     emitter = events.get("__event_emitter__")
 
     async def bound(entry):
-        if not entry.get("child"):
+        identity = entry.get("child") or entry.get("created")
+        if not identity:
             return
         async with event_lock:
             if entry.get("linked"):
                 return
-            child_id, message_id = entry["child"]
+            child_id, message_id = identity
             correlation = {"request_id": state["request_id"], "task_id": entry["task_id"],
                            "task_index": entry["index"], "agent_id": entry["agent_id"],
                            "parent_message_id": state["message_id"], "message_id": message_id}
@@ -198,11 +206,15 @@ def worker_runtime(adapter, request, user, metadata, state, events):
             if emitter and not entry.get("linked"):
                 url = "/c/" + child_id
                 name = str(entry["index"] + 1) + ". " + entry["agent_id"]
-                await emitter({"type": "source", "data": {
+                source = {
                     "source": {"name": name, "url": url},
                     "document": ["[Открыть выполнение](" + url + ")"],
                     "metadata": [{"source": url, "name": name}],
-                }})
+                }
+                if hasattr(adapter, "emit_parallel_source"):
+                    await adapter.emit_parallel_source(state, user, metadata, source)
+                else:
+                    await emitter({"type": "source", "data": source})
             entry["linked"] = True
             await progress(entry, "running")
 
@@ -236,6 +248,11 @@ def worker_runtime(adapter, request, user, metadata, state, events):
                 "message_id": state["message_id"], "session_id": metadata.get("session_id"),
                 "chat_context": {PARALLEL_TICKET: ticket, "params": deepcopy(metadata.get("params", {}))},
                 "files": deepcopy(entry["files"])}
+            async def child_created(chat_id, message_id):
+                entry["created"] = (chat_id, message_id)
+                await bound(entry)
+
+            native_metadata["child_created"] = child_created
             native_result = await adapter.native_delegate(request, actor, native_metadata,
                                                           entry["native_task"], [f["id"] for f in entry["files"]])
             entry["result"] = await collect_result(adapter, actor, entry, native_result)
@@ -255,8 +272,10 @@ def worker_runtime(adapter, request, user, metadata, state, events):
                     await find_unbound_child(adapter, request, user, entry)
                     if entry.get("child"):
                         entry["result"]["chat_url"] = "/c/" + entry["child"][0]
-                        await adapter.stop_child(request, entry["child"][0], user)
-                        await bound(entry)
+                        try:
+                            await adapter.stop_child(request, entry["child"][0], user)
+                        finally:
+                            await bound(entry)
                 finally:
                     await close_mcp_sessions(entry.get("scope", {}).get("lite_handoff_mcp", {}).values())
                 async with event_lock:
@@ -368,7 +387,7 @@ def parallel_tool(adapter, request, user, metadata, state, events):
             group["status"] = ("timed_out" if asyncio.get_running_loop().time() >= group["deadline"]
                                    else "cancelled")
             for other in group["participants"]:
-                if group["status"] == "cancelled" and other is not participant and not other.done():
+                if group["status"] == "cancelled" and other is not participant and not other.done() and not other.cancelling():
                     other.cancel()
             group["preflight"].cancel()
             for missing, observed in enumerate(calls):

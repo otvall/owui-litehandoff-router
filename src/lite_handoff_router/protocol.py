@@ -104,6 +104,21 @@ def completed_pairs(messages):
     return pairs
 
 
+def check_routing_result_limits(state, messages):
+    """A server-observed routing call cannot continue with a truncated receipt."""
+    routing_call_ids = {
+        call.get("id") for call in state.get("audit", ())
+        if call.get("name") in {"lite_delegate", "delegate_task"}
+    } - {None}
+    for message in messages[state.get("user_boundary", last_user(messages)) + 1:]:
+        if message.get("role") != "tool" or message.get("tool_call_id") not in routing_call_ids:
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and "\n\n[Truncated: " in content and not object_value(content):
+            raise ValueError("OWUI truncated a routing Tool result (tools.output_max_chars). "
+                             "The request cannot continue with an incomplete result.")
+
+
 async def delegate(adapter, request, user, state, agent_id):
     handoff_barrier(state)
     if state["active_agent"]:

@@ -12,7 +12,7 @@ from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, router_pr
 from .protocol import delegate_tool, last_user
 from .parallel import parallel_tool, ROUTING_TOOLS, downstream_data
 from .resources import ResourceScope, check_routing_skill
-from .terminals import terminal_binding, prepare_terminal_scope, is_terminal_tool
+from .terminals import TERMINAL_CONTEXT_KEYS, terminal_binding, prepare_terminal_scope, is_terminal_tool
 from .native_context import native_pairs, native_view_keys
 from .tool_history import ToolResultWindow
 from .context_policy import summary_model_id
@@ -316,8 +316,11 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     tools = final_metadata.get("tools")
     if not isinstance(tools, dict):
         raise ValueError("Destination inlet returned an invalid Tool registry")
-    if (final_metadata.get("terminal_id") != terminal_id or draft.get("terminal_id") is not None
-            or final_metadata.get("terminal_skills")
+    if (final_metadata.get("terminal_id") != terminal_id
+            or any(draft.get(key) is not None or (final_metadata.get("chat_context") or {}).get(key) is not None
+                   for key in TERMINAL_CONTEXT_KEYS)
+            or any(final_metadata.get(key) is not None
+                   for key in TERMINAL_CONTEXT_KEYS if key != "terminal_id")
             or any(isinstance(s, dict) and s.get("is_terminal") is True
                    for s in final_metadata.get("tool_servers") or [])):
         raise ValueError("Destination inlet changed protected terminal context")
@@ -353,6 +356,10 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         question = last_user(draft["messages"])
         if question >= 0 and draft["messages"][question + 1:question + 3] != catalog_context:
             raise ValueError("Destination inlet moved protected Skill catalog away from the current question")
+    # Use native OWUI's null representation for assistant messages containing only calls.
+    for message in draft["messages"]:
+        if message.get("role") == "assistant" and message.get("tool_calls") and message.get("content") in (None, ""):
+            message["content"] = None
     for name, tool in list(tools.items()):
         if not isinstance(tool, dict) or (tool.get("spec") or {}).get("name") != name:
             raise ValueError("Tool schema name does not match its registry key: " + name)

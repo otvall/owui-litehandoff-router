@@ -83,9 +83,16 @@ class RouterTest(unittest.IsolatedAsyncioTestCase):
         draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {})
         self.assertIn("run_command", tools)
         self.assertEqual(draft["metadata"]["terminal_id"], "chat-terminal")
+        body["machine_id"] = "chat-machine"
+        state = begin(request, body, metadata, "u", {}, [], [], [])
+        metadata["machine_id"] = body.pop("machine_id")
+        draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {})
+        self.assertEqual(draft["metadata"]["terminal_id"], "chat-machine")
+        metadata["machine_skill_fingerprints"] = {"old": "fingerprint"}
         model["info"]["meta"]["terminalId"] = "default-terminal"
         draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {})
-        self.assertEqual(draft["metadata"]["terminal_id"], "chat-terminal")
+        self.assertEqual(draft["metadata"]["terminal_id"], "chat-machine")
+        self.assertNotIn("machine_skill_fingerprints", draft["metadata"])
         model["info"]["meta"]["capabilities"]["terminal"] = False
         draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {})
         self.assertNotIn("run_command", tools)

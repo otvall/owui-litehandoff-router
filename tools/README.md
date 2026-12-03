@@ -1,13 +1,32 @@
-Build the two independent Functions for Open WebUI 0.13.3 with
-`python3 tools/build_functions.py`. Historical HTTP/browser reports in
-`docs/acceptance.md` describe their original releases; they do not establish
-0.13.3 acceptance. See `docs/owui-0133-context-validation.md` for the 0.13.3 results.
+Build the two independent Functions for Open WebUI 0.13.5 with
+`python3 tools/build_functions.py`. See [acceptance results](../docs/acceptance.md)
+for the cases checked on each release.
 
 The optional routing Skill author has its own build:
 `python3 tools/build_authoring_agent.py`. It produces a standalone Workspace
 Tool and two ZIP packages; do not install its Python file as a Function.
 See [setup and permissions](../docs/routing-author-agent.md) and
 [build and test contracts](../docs/development.md#комплект-автора-routing-skills).
+
+## Проверка миграции истории 0.13.3 → 0.13.5
+
+С уже скачанными официальными образами `v0.13.3-slim` и `v0.13.5-slim` запустите
+`sh tools/run_owui_migration_gate.sh`. Скрипт создаёт временную SQLite-базу с
+обычным чатом, разветвлённым ответом, handoff, двумя дочерними чатами и файлом.
+Затем он проверяет чтение восстановленной копии на 0.13.3 и запускает штатную
+миграцию отдельной копии на 0.13.5. После миграции скрипт правит боковую
+ветку, устанавливает обе Functions Lite и отправляет через API OWUI
+запросы регенерации и следующего хода. Локальный синтетический провайдер
+позволяет сверить, какую историю Router передал модели. Контейнеры изолированы
+от внешней сети и используют только тестовые данные.
+
+Для рабочего обновления остановите все серверы и воркеры. Сделайте
+согласованную резервную копию базы и связанных данных, включая хранилище
+вложений, ключ `WEBUI_SECRET_KEY`, настройки, Valves и экспорты Functions.
+Сначала проверьте переход на копии. После миграции запускайте серверы и
+воркеры на одной версии с согласованной парой экспортов. Для возврата
+остановите 0.13.5, восстановите снимок и запускайте 0.13.3 с его экспортами.
+[Порядок миграции в релизе OWUI](https://github.com/open-webui/open-webui/blob/v0.13.5/CHANGELOG.md#L139-L147)
 
 ## Selective terminal acceptance
 
@@ -230,6 +249,12 @@ These are integration fixtures, not production APIs or routing quality tests.
 
 ## Product parallel acceptance
 
+Для нового изолированного контейнера 0.13.5 запустите
+`sh tools/run_owui_parallel_gate.sh`. Чтобы выполнить тот же сценарий на
+мигрированной базе, запустите `LHR_MIGRATION_PARALLEL=1 sh tools/run_owui_migration_gate.sh`.
+Оба прогона используют два экспорта Functions, синтетические данные и
+loopback-провайдер.
+
 After the gate setup, copy `parallel_acceptance.py` to the same private directory
 and replace the export contents with `docker cp dist/. owui-router-test:/tmp/lhr-parallel-gate/dist`.
 Use the current `parallel_gate_provider.py` (Router/A/B/C) on loopback 8768.
@@ -345,7 +370,16 @@ OWUI release metadata is informational. Fixtures keep disposable-directory and
 admin safeguards, but do not reject a server by version number. The dependency
 pin in `requirements-native.txt` reproduces the tested environment only.
 
-## Native context HTTP gate 0.13.3
+## Native context HTTP gate
+
+На OWUI 0.13.5 `sh tools/run_owui_parallel_gate.sh` проверяет нативную память,
+изоляцию дочерних запросов, `content: null` в сообщениях с Tool calls и
+повтор после переполнения контекста. Маршрут через настоящий LiteLLM Proxy
+запускается командой `LHR_LITELLM_IMAGE=<локальный-образ-или-digest> sh tools/run_owui_litellm_gate.sh`.
+Контейнеры разделяют сеть без внешнего доступа и используют локальный
+синтетический провайдер.
+
+### Историческая проверка на 0.13.3
 
 `native_context_http.py` requires the existing isolated tgate fixtures in
 `lhr-0133-checks-20261109`, current exports in `/tmp/lhr-terminal-gate/dist/`,
@@ -367,3 +401,13 @@ export only sanitized evidence. It is not a real LLM or embeddings evaluation.
 комплект на изолированных fixtures; `lifecycle` и `controls` проверяют отмену и ошибки.
 Старый `parallel_gate_pipe.py` — исторический самостоятельный batch-эксперимент,
 он не проверяет текущий product-контракт и не должен использоваться как его приёмка.
+
+## Isolated native release matrix
+
+Run `sh tools/run_native_matrix.sh` from the checkout. Docker uses the official
+0.13.3 and 0.13.5 slim images by digest, including their bundled dependencies.
+Preload these images on the connected machine for an offline run. Each test
+container has networking disabled and uses a fresh SQLite database and a
+temporary copy of the checkout so the suite can rebuild exports. The runner
+prints and checks the installed release before running each full suite. The
+command returns a failure if either suite fails.

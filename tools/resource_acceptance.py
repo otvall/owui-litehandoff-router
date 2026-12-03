@@ -74,6 +74,7 @@ async def prepare_private_records(state):
     if secret.exists():
         os.environ["WEBUI_SECRET_KEY"]=secret.read_text().strip()
     from open_webui.internal.db import get_async_db_context
+    from open_webui.models.access_grants import AccessGrants
     from open_webui.models.models import Model
     from open_webui.models.tools import Tool, Tools
     from open_webui.models.skills import Skill
@@ -88,6 +89,9 @@ async def prepare_private_records(state):
                 assert row is not None
                 row.user_id=owner
         await session.commit()
+    for resource_type, identifiers in (("tool", TOOLS), ("skill", SKILLS)):
+        for identifier in identifiers:
+            await AccessGrants.set_access_grants(resource_type, identifier, [])
     for identifier in TOOLS:
         await Tools.update_user_valves_by_id_and_user_id(identifier,owner,{"label":"owner-private-setting"})
         for key in ("user","user2"):
@@ -109,7 +113,8 @@ def assert_private():
         for collection, identifiers in (("tools",TOOLS),("skills",SKILLS)):
             rows=gate.api("/api/v1/"+collection+"/",token=token)
             rows=rows.get(collection,rows.get("items",[])) if isinstance(rows,dict) else rows
-            assert not identifiers & {r["id"] for r in rows}
+            leaked = identifiers & {r["id"] for r in rows}
+            assert not leaked, f"Unexpected {collection} in actor catalog: {sorted(leaked)}"
             for identifier in identifiers:
                 try:
                     gate.api("/api/v1/"+collection+"/id/"+identifier,token=token)

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from lite_handoff_router.protocol import confirmed_target, delegate, delegate_tool
+from lite_handoff_router.protocol import check_routing_result_limits, confirmed_target, delegate, delegate_tool
 from tests.test_preparation import Directory
 from tests.test_router import Adapter, User
 from lite_handoff_router.entrypoints import lite_handoff_router
@@ -46,6 +46,16 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         messages[1]["tool_calls"].insert(0, call("view_skill", "s", {"id": "route-a"}))
         messages.insert(2, {"role": "tool", "tool_call_id": "s", "content": "Instructions"})
         self.assertEqual(confirmed_target(self.state, messages), "a")
+
+    async def test_only_truncated_current_routing_results_block_continuation(self):
+        messages = await self.exchange()
+        self.state["audit"] = [{"id": "d", "name": "lite_delegate"}]
+        check_routing_result_limits(self.state, messages)
+        messages[-1]["content"] = '{"agent_id":\n\n[Truncated: 933 characters, limit 12]'
+        with self.assertRaisesRegex(ValueError, "tools.output_max_chars"):
+            check_routing_result_limits(self.state, messages)
+        messages[-1]["tool_call_id"] = "unrelated"
+        check_routing_result_limits(self.state, messages)
 
     async def test_competing_delegate_calls_fail(self):
         messages = await self.exchange()

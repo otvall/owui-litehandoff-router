@@ -9,6 +9,7 @@ from .routing_skill_renderer import matching_routing_name, render, routing_name_
 from .routing_profiles import ROUTING_INDEX, routing_entries, routing_file_map, routing_index, routing_profile_path
 from .routing_profiles import unique_routing_keys
 from .routing_trace import trusted_routing_trace
+from .terminals import terminal_binding
 
 
 def authoring_template():
@@ -430,7 +431,7 @@ class Tools:
             "builtin_tools": meta.get("builtinTools") or {},
             "tool_ids": tool_ids, "skills": skills,
             "tools": [await authoring_tool_specs(identifier, user) for identifier in tool_ids],
-            "terminal_configured": bool((meta.get("lite_handoff") or {}).get("terminal_id")),
+            "terminal_configured": bool(terminal_binding({"info": {"meta": meta}})),
             "limitations": [
                 "These are stored model settings, not proof of working external services or effective runtime tools.",
                 "Dynamic Filters, inherited base prompts, knowledge contents and external server schemas are not inspected.",

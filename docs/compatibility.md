@@ -1,6 +1,6 @@
 # OWUI compatibility
 
-Разработано и проверено под **Open WebUI 0.13.3**, Python 3.11/3.12.
+Целевой релиз — **Open WebUI 0.13.5**, Python 3.11/3.12. Нативная матрица включает 0.13.3.
 Все обращения к внутренним API находятся в `src/lite_handoff_router/owui_adapter.py`.
 Обе Functions содержат информационную metadata `developed_for_open_webui_version`.
 Номер установленной версии не проверяется и не блокирует запуск. На других

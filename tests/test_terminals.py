@@ -17,6 +17,12 @@ class TerminalBindingTest(unittest.TestCase):
         meta["capabilities"]["terminal"] = False
         self.assertIsNone(terminal_binding(self.model(meta)))
 
+    def test_machine_binding_supersedes_both_previous_fields_and_preserves_clear(self):
+        previous = {"terminalId": "terminal", "lite_handoff": {"terminal_id": "legacy"}}
+        self.assertEqual(terminal_binding(self.model(previous)), "terminal")
+        self.assertEqual(terminal_binding(self.model({**previous, "machineId": " machine "})), "machine")
+        self.assertIsNone(terminal_binding(self.model({**previous, "machineId": None})))
+
     def test_invalid_native_binding_is_rejected(self):
         for value in (False, 1, [], {}):
             with self.assertRaisesRegex(ValueError, "terminalId"):

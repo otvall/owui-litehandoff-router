@@ -37,12 +37,15 @@ PRESENTATION_TOOL = '''class Tools:
         for value in values:
             for artifact in value['files']:
                 source = await get_file_by_id(artifact['id'], user=user, db=None)
-                assert b',42' in Path(Storage.get_file(source.path)).read_bytes()
+                source = source.model_dump() if hasattr(source, 'model_dump') else source
+                assert b',42' in Path(Storage.get_file(source['path'])).read_bytes()
         row = await upload_file_handler(__request__, file=UploadFile(file=BytesIO(document.encode()),filename='presentation.html'),
                                         metadata={}, process=False, process_in_background=False, user=user)
-        file = {'type':'file','id':row.id,'name':'presentation.html','url':'/api/v1/files/'+row.id+'/content'}
+        row = row.model_dump() if hasattr(row, 'model_dump') else row
+        file = {'type':'file','id':row['id'],'name':'presentation.html','url':'/api/v1/files/'+row['id']+'/content'}
         await __event_emitter__({'type':'files','data':{'files':[file]}})
-        return json.dumps({'presentation':file,'forecasts':len(values)})
+        details = 'retry-fixture-' * 2000 if 'retry context' in str(__messages__) else ''
+        return json.dumps({'presentation':file,'forecasts':len(values),'details':details})
 '''
 
 
@@ -137,7 +140,7 @@ def install():
     print('Product exports installed; two test groups configured')
 
 
-def start(question='parallel product', user_key='user', chat_id=None, messages=None, parent_id=None):
+def start(question='parallel product', user_key='user', chat_id=None, messages=None, parent_id=None, features=None):
     token = json.loads(gate.STATE.read_text())[user_key]['token']
     uid,aid=str(uuid4()),str(uuid4())
     question += ' run='+aid
@@ -147,6 +150,8 @@ def start(question='parallel product', user_key='user', chat_id=None, messages=N
                         'models':['lhr-parallel'],'timestamp':int(time.time())}}
     if chat_id:
         body['chat_id']=chat_id
+    if features is not None:
+        body['features']=features
     result=gate.api('/api/chat/completions',body,token=token)
     run={'chat_id':result['chat_id'],'message_id':aid,'user_key':user_key}
     gate.private_json(ROOT/'last-product-run.json',run)
@@ -189,9 +194,14 @@ def verify(report):
     other=state['user2' if report['user_key']=='user' else 'user']['token']
     message=report['message']
     assert not message.get('error')
-    calls=[o for o in message['output'] if o['type']=='function_call']
-    assert [c['name'] for c in calls]==['view_skill']+['delegate_task']*4+['lite_delegate','make_presentation']
-    assert all(c['status']=='completed' for c in calls)
+    calls=[o for o in message['output'] if o['type']=='function_call' and not o.get('hidden')]
+    assert [c['name'] for c in calls]==['read_routing_profile']+['delegate_task']*4+['lite_delegate','make_presentation']
+    assert all(c['status']=='completed' for c in calls), [
+        (call['name'], call['status'], next(
+            (item.get('output') for item in message['output']
+             if item.get('type') == 'function_call_output' and item.get('call_id') == call.get('call_id')), None))
+        for call in calls if call['status'] != 'completed'
+    ]
     group=group_result(message)
     assert group['status']=='completed' and len(group['results'])==4
     assert 'ticket' not in json.dumps(group) and 'nonce' not in json.dumps(group)

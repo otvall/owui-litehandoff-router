@@ -6,7 +6,7 @@ from ..model_execution import prepare_model
 from ..completion_context import CompletionContext
 from ..context_policy import summary_model_id
 from ..owui_adapter import OWUIAdapter
-from ..protocol import confirmed_target
+from ..protocol import check_routing_result_limits, confirmed_target
 from ..runtime import require, metadata_draft, publish
 from ..history import refresh_source
 from ..capabilities import close_mcp_sessions
@@ -27,6 +27,7 @@ class Pipe:
         user = await adapter.user(__user__["id"])
         state = require(__request__, __metadata__, user.id)
         refresh_source(state, body.get("messages", []))
+        check_routing_result_limits(state, state["source"])
         if state.get("native_context") is None:
             converted = (adapter.native_context_messages(__request__, __metadata__, state)
                          if __request__.scope["lite_handoff_metadata"].get("initial_output") else [])
