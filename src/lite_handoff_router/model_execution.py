@@ -10,15 +10,17 @@ from .capabilities import load_capabilities
 from .binding import bind_tool_context
 from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, router_projection, agent_projection, current_profile_reads
 from .protocol import delegate_tool, last_user
-from .parallel import parallel_tool, ROUTING_TOOLS, downstream_data
+from .parallel import background_tool, ROUTING_TOOLS, downstream_data
 from .resources import ResourceScope, check_routing_skill
 from .terminals import TERMINAL_CONTEXT_KEYS, terminal_binding, prepare_terminal_scope, is_terminal_tool
 from .native_context import native_pairs, native_view_keys
 from .tool_history import ToolResultWindow
 from .context_policy import summary_model_id
 from .shared_summary import summary_projection_turns
+from .tool_labels import LITE_TOOL_LABELS
 
 ENVELOPE = frozenset({"stream", "stream_options", "files"})
+VISUALIZATION = "render_visualization"
 WORKER_PROMPT = (
     "You are executing one assignment from Router. Router already manages the group and number of runs. "
     "Perform only your assigned task; do not organize other agents or repeat the assignment merely "
@@ -210,14 +212,14 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         tools[ROUTING_PROFILE_READER] = routing_profile_tool(adapter, request, user, metadata, state)
         tools["lite_delegate"] = delegate_tool(adapter, request, user, metadata, state)
         group = state.get("parallel") or {}
-        if group.get("max_tasks"):
+        if state.get("background_model_id") and group.get("max_tasks"):
             reason = (await adapter.parallel_reason(request, metadata, user) if metadata.get("chat_id")
                       else "Parallel tasks require a saved chat")
             group["unavailable_reason"] = reason
             if reason:
                 draft["messages"].insert(0, {"role": "system", "content": reason})
             else:
-                tools["delegate_task"] = parallel_tool(adapter, request, user, metadata, state, events)
+                tools["delegate_task"] = background_tool(adapter, request, user, metadata, state)
     else:
         for name in ROUTING_TOOLS:
             tools.pop(name, None)
@@ -231,13 +233,28 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
                 raise ValueError("Reserved Skill reader collision: " + name)
             tools[name] = await scoped_reader(adapter, builtins[name], skill_ids, owner, draft["messages"],
                                                check_scope=resources.skill)
+    visualizations_enabled = (
+        (meta.get("capabilities") or {}).get("builtin_tools", True)
+        and (meta.get("builtinTools") or {}).get("visualizations") is True
+    )
+    visualization_tools = set()
+    if visualizations_enabled:
+        native = (await adapter.builtins(request, model, extra)).get(VISUALIZATION)
+        if native is not None:
+            if VISUALIZATION in tools:
+                raise ValueError("Builtin visualization Tool name conflicts with an attached Tool: " + VISUALIZATION)
+            tools[VISUALIZATION] = native
+            visualization_tools.add(VISUALIZATION)
     if (state.get("native_context") or {}).get("records"):
         state["native_context_allowed"] = await adapter.native_context_policy(
             request, metadata, state, model, user)
     limit = (state.get("context_policy") or {}).get("tool_result_history_limit")
     window = ToolResultWindow(limit) if limit is not None else None
     if target:
-        history = agent_projection(state, target, set(tools), skill_ids, window=window)
+        history_tools = set(tools)
+        if state.get("background_worker_model_id") and metadata.get("deferred_tools"):
+            history_tools.add("search_tools")
+        history = agent_projection(state, target, history_tools, skill_ids, window=window)
     else:
         if state.get("historical_handoff_statuses") is None and hasattr(adapter, "historical_handoff_statuses"):
             state["historical_handoff_statuses"] = await adapter.historical_handoff_statuses(
@@ -258,6 +275,12 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
                                     readable_profiles=readable_profiles)
     systems = [m for m in draft["messages"] if m.get("role") == "system"]
     index = last_user(history)
+    if index >= 0 and state.get("background_question") is not None:
+        history[index] = {**history[index], "content": deepcopy(state["background_question"])}
+        if not target:
+            systems.append({"role": "system", "content":
+                "The background assignments have verified results. Continue the original request "
+                "and use lite_delegate for the final specialist if needed. Do not start another group."})
     if target:
         state["agent_history_question"] = deepcopy(history[index]) if index >= 0 else None
     if index >= 0:
@@ -272,11 +295,14 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if collisions:
         raise ValueError("Reserved Tool collision: " + ", ".join(sorted(collisions)))
     draft["tools"] = [{"type": "function", "function": tool["spec"]} for tool in tools.values()]
+    protected_native = terminal_names | visualization_tools
     protected = {name: (tool["callable"], deepcopy(tool["spec"]), tool.get("tool_id"), tool.get("type"))
-                 for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names | {ROUTING_PROFILE_READER}}
+                 for name, tool in tools.items()
+                 if name in READERS | ROUTING_TOOLS | protected_native | {ROUTING_PROFILE_READER}}
     metadata["tools"] = tools
-    metadata["model_id"] = model["id"]
-    metadata["model"] = deepcopy(model)
+    transport_id = state.get("background_worker_model_id")
+    metadata["model_id"] = transport_id or model["id"]
+    metadata["model"] = deepcopy(request.app.state.MODELS[transport_id] if transport_id else model)
     native_snapshot = deepcopy(state.get("native_context"))
     native_allowed_snapshot = deepcopy(state.get("native_context_allowed"))
     native_output_snapshot = deepcopy(metadata.get("initial_output"))
@@ -327,7 +353,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     schemas = [schema.get("function") for schema in (draft.get("tools") or []) if isinstance(schema, dict)]
     terminal_found = {name for name, tool in tools.items() if isinstance(tool, dict) and is_terminal_tool(tool)}
     reserved = {SKILL_CATALOG, ROUTING_PROFILE_READER, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
-    for name in READERS | ROUTING_TOOLS | reserved | terminal_names | terminal_found:
+    for name in READERS | ROUTING_TOOLS | reserved | protected_native | terminal_found:
         expected = protected.get(name)
         found = tools.get(name)
         public = [schema for schema in schemas if isinstance(schema, dict) and schema.get("name") == name]
@@ -336,7 +362,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
                 raise ValueError("Destination inlet added a reserved Tool: " + name)
         elif (not isinstance(found, dict) or found.get("callable") is not expected[0]
               or found.get("spec") != expected[1] or public != [expected[1]]
-              or (name in terminal_names and (found.get("tool_id"), found.get("type")) != expected[2:])):
+              or (name in protected_native and (found.get("tool_id"), found.get("type")) != expected[2:])):
             raise ValueError("Destination inlet replaced a protected Tool: " + name)
     if before_inlet is not None:
         after_inlet = summary_projection_turns(draft["messages"], packet)
@@ -368,11 +394,15 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         if name in terminal_names:
             async def check(arguments, terminal_id=terminal_id):
                 await resources.terminal(terminal_id)
-        elif identifier and name not in READERS | ROUTING_TOOLS:
+        elif identifier and name not in READERS | ROUTING_TOOLS | visualization_tools:
             async def check(arguments, identifier=identifier):
                 await resources.tool(identifier)
         pinned_context = ({"__metadata__": {k: v for k, v in final_metadata.items() if k != "initial_output"}}
                           if (state.get("native_context") or {}).get("records") else None)
+        if name in LITE_TOOL_LABELS and name in READERS | ROUTING_TOOLS:
+            tool = {**tool, "tool_labels": dict(LITE_TOOL_LABELS[name])}
         tools[name] = await bind_tool_context(adapter, tool, draft["messages"], check=check, pinned=pinned_context)
-    draft["tools"] = [{"type": "function", "function": tool["spec"]} for tool in tools.values()]
+    deferred = await adapter.prepare_background_tools(draft, tools, extra) if transport_id else set()
+    draft["tools"] = [{"type": "function", "function": tool["spec"]}
+                      for name, tool in tools.items() if name not in deferred]
     return draft, tools

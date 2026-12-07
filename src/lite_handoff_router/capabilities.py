@@ -5,6 +5,8 @@ from copy import deepcopy
 import hashlib
 import logging
 
+from .tool_labels import tool_labels
+
 MCP_CLOSE_TIMEOUT = 5
 mcp_log = logging.getLogger(__name__)
 
@@ -191,7 +193,10 @@ async def load_capabilities(adapter, request, tool_ids, user, extra):
                 if name in tools:
                     raise ValueError("Conflicting Tool name: " + name)
 
-                tools[name] = {"spec": {**deepcopy(spec), "name": name},
+                definition = getattr(session.client, "tool_definitions", {}).get(spec["name"], {})
+                title = tool_labels({"display_name": definition.get("title")},
+                                    {"display_name": (definition.get("annotations") or {}).get("title")})
+                tools[name] = {"spec": {**deepcopy(spec), "name": name}, **title,
                                "callable": mcp_invoker(adapter, server_id, user, session, spec["name"]),
                                "type": "mcp", "tool_id": identifier, "direct": False}
         return tools, instructions

@@ -15,7 +15,7 @@ RECEIPT = "lite_router"
 
 
 def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, skill_ids,
-          *, max_parallel_tasks=4, parallel_timeout_seconds=300, context_policy=None, chat_skill_ids=(),
+          *, max_parallel_tasks=4, context_policy=None, chat_skill_ids=(),
           routing_skill_id=""):
     chat_terminal = body.get("machine_id", body.get("terminal_id"))
     state = {
@@ -35,7 +35,7 @@ def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, ski
         "generation": 0, "audit": [],
         "native_context": None,
         "context_policy": ContextPolicy.model_validate(context_policy or {}).model_dump(),
-        "parallel": group_state(max_parallel_tasks, parallel_timeout_seconds),
+        "parallel": group_state(max_parallel_tasks),
     }
     request.scope[SCOPE_KEY] = state
     request.scope["lite_handoff_metadata"] = metadata

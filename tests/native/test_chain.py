@@ -248,9 +248,12 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["chat_id"], "local:" + suffix)
         self.assertEqual(metadata["message_id"], "answer-" + suffix)
         self.assertEqual(request.scope["lite_handoff_router"]["active_agent"], agent_id)
-        statuses = [event["data"]["description"] for event in events
+        statuses = [event["data"] for event in events
                     if event.get("type") == "status" and event.get("data", {}).get("action") == "handoff"]
-        self.assertEqual(statuses, ["Передача: " + agent_id])
+        self.assertEqual(statuses, [{"action": "handoff", "description": "Передача: " + agent_id,
+                                     "done": True, "agent_id": agent_id, "agent_name": agent_id,
+                                     "call_id": delegate_call["call_id"]}])
+        self.assertFalse(any("selected_model_id" in event.get("data", {}) for event in events))
         audit = request.scope["lite_handoff_router"]["audit"]
         self.assertEqual([record["executor"]["kind"] for record in audit], ["router", "router", "agent", "agent"])
         self.assertEqual(len(request.scope["lite_handoff_router"]["pending"][0]["router_calls"]), 2)
@@ -382,6 +385,8 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
         request_budget, _, filter_seen, filter_events = await next_turn("profile a budget filter")
         self.assertEqual([p["model"] for p in filter_seen], ["router-llm", "router-llm"])
         self.assertIsNone(request_budget.scope["lite_handoff_router"]["active_agent"])
+        self.assertFalse(any(event.get("type") == "status" and event.get("data", {}).get("action") == "handoff"
+                             for event in filter_events))
         self.assertIn("Входной контекст превышает бюджет", str(filter_events))
         self.assertNotIn("FILTER_PROMPT", str(filter_events))
 

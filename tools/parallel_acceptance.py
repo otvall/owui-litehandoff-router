@@ -61,7 +61,8 @@ def upsert(collection, identifier, form):
     return result
 
 
-def install():
+def install(*, agent_test_filters=True, exports_dir=None):
+    exports_dir = exports_dir or ROOT / 'dist'
     state = json.loads(gate.STATE.read_text())
     if 'user2' not in state:
         password = secrets.token_urlsafe(24)
@@ -90,15 +91,15 @@ def install():
                 upsert(collection,identifier,{**full,'access_grants':all_grants})
             if identifier in {'agent-a-pgate','agent-b-pgate'}:
                 upsert('models',identifier,{**row,'access_grants':all_grants if identifier=='agent-a-pgate' else first_grant})
-    for identifier, content in (('lhr_parallel_preparation',(ROOT/'dist/router_preparation.py').read_text()),
-                                ('lhr_parallel_pipe',(ROOT/'dist/lite_handoff_router.py').read_text())):
+    for identifier, content in (('lhr_parallel_preparation',(exports_dir/'router_preparation.py').read_text()),
+                                ('lhr_parallel_pipe',(exports_dir/'lite_handoff_router.py').read_text())):
         if 'preparation' in identifier:
             content = content.replace('AGENTS: dict[str, str] = {}',
                 "AGENTS: dict[str, str] = {'agent-a-pgate':'route-a-pgate','agent-b-pgate':'route-b-pgate','agent-c-pgate':'route-c-pgate'}")
         row = upsert('functions',identifier,{'id':identifier,'name':identifier,'content':content,'meta':{}})
         if not row['is_active']:
             gate.api('/api/v1/functions/id/'+identifier+'/toggle',{})
-    for letter in 'ab':
+    for letter in ('ab' if agent_test_filters else ''):
         identifier='pgate_inlet_'+letter
         content='''class Filter:
     async def inlet(self, body: dict, __model__: dict, __metadata__: dict):
@@ -156,6 +157,19 @@ def start(question='parallel product', user_key='user', chat_id=None, messages=N
     run={'chat_id':result['chat_id'],'message_id':aid,'user_key':user_key}
     gate.private_json(ROOT/'last-product-run.json',run)
     return run
+
+
+def install_background_model(service):
+    router = next(row for row in gate.api("/api/v1/models/all") if row["id"] == "lhr-parallel")
+    upsert("models", service, {
+        "id": service, "name": "Background execution", "base_model_id": "lhr_parallel_pipe",
+        "meta": {"filterIds": ["lhr_parallel_preparation"], "hidden": True},
+        "params": {"function_calling": "native"}, "access_grants": router["access_grants"],
+    })
+    filter_url = "/api/v1/functions/id/lhr_parallel_preparation/valves"
+    valves = gate.api(filter_url) or {}
+    gate.api(filter_url + "/update", {**valves, "background_model_id": service})
+    return filter_url
 
 
 def finish(run):

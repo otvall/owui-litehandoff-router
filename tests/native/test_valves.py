@@ -31,9 +31,9 @@ class NativeValvesTest(unittest.IsolatedAsyncioTestCase):
         url = "/api/v1/functions/id/" + identifier + "/valves"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             result = await client.post(url + "/update", json={
-                "max_parallel_tasks": "0", "parallel_timeout_seconds": "300"})
+                "max_parallel_tasks": "0"})
             self.assertEqual(result.status_code, 200, result.text)
-            self.assertEqual(result.json(), {"max_parallel_tasks": 0, "parallel_timeout_seconds": 300})
+            self.assertEqual(result.json(), {"max_parallel_tasks": 0})
             saved = await client.get(url)
             self.assertEqual(saved.json()["max_parallel_tasks"], 0)
             state = source.group_state(module.Valves(**saved.json()).max_parallel_tasks)
@@ -41,8 +41,8 @@ class NativeValvesTest(unittest.IsolatedAsyncioTestCase):
             spec = (await client.get(url + "/spec")).json()
             self.assertEqual(spec["properties"]["max_parallel_tasks"]["minimum"], 0)
             self.assertEqual(set(spec["properties"]), {
-                "priority", "max_parallel_tasks", "parallel_timeout_seconds",
-                "base_tool_ids", "base_skill_ids", "routing_skill_id", "tool_result_history_limit",
+                "priority", "max_parallel_tasks",
+                "base_tool_ids", "base_skill_ids", "routing_skill_id", "tool_result_history_limit", "background_model_id",
                 "shared_summary_model_id", "context_window_tokens", "shared_summary_trigger_percent",
             })
             self.assertEqual(spec["properties"]["routing_skill_id"]["default"], "")
@@ -55,7 +55,7 @@ class NativeValvesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spec["properties"]["shared_summary_trigger_percent"]["default"], 90)
             previous_values = {
                 "tool_result_history_limit": 5, "max_parallel_tasks": 0, "context_window_tokens": 25000,
-                "router_summary_trigger_tokens": 1, "agent_summary_trigger_tokens": 2,
+                "parallel_timeout_seconds": 300, "router_summary_trigger_tokens": 1, "agent_summary_trigger_tokens": 2,
                 "context_input_budget_tokens": 12000, "context_model_input_budgets": {"agent": 6000},
                 "context_model_window_tokens": {"agent": 15000}, "context_safety_margin_tokens": 800,
                 "context_summary_enabled": True,
@@ -67,6 +67,7 @@ class NativeValvesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(previous.shared_summary_trigger_percent, 90)
             self.assertEqual(previous.context_window_tokens, 25000)
             self.assertNotIn("router_summary_trigger_tokens", previous.model_dump())
+            self.assertNotIn("parallel_timeout_seconds", previous.model_dump())
 
             edited = {**(await client.get(url)).json(), "context_window_tokens": "26000",
                       "shared_summary_trigger_percent": "80", "tool_result_history_limit": "0"}

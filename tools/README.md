@@ -255,8 +255,45 @@ These are integration fixtures, not production APIs or routing quality tests.
 Оба прогона используют два экспорта Functions, синтетические данные и
 loopback-провайдер.
 
+### Native Visualizations browser acceptance
+
+Подготовьте официальный образ `ghcr.io/open-webui/open-webui:v0.13.5-slim`,
+Node.js, Playwright и его Chromium. Укажите абсолютный путь к модулю
+Playwright в `LHR_PLAYWRIGHT_MODULE`, если он установлен вне checkout.
+Стенд использует временную БД, тестовые модели и публикует порты на loopback.
+
+В первом терминале запустите:
+
+```sh
+python3 tools/build_functions.py
+LHR_VISUAL_GATE_CONTAINER=owui-native-viz-test sh tools/run_owui_parallel_gate.sh
+```
+
+После сообщения `Native visualizer gate ready` выполните во втором терминале:
+
+```sh
+umask 077
+container=owui-native-viz-test
+run_dir=$(mktemp -d)
+owui="http://$(docker port "$container" 8080/tcp)"
+provider="http://$(docker port "$container" 8768/tcp)"
+docker exec "$container" cat /tmp/lhr-parallel-gate/browser-accounts.json > "$run_dir/accounts.json"
+node tools/native_visualizer_browser.cjs "$owui" "$provider" "$run_dir/accounts.json" "$run_dir/native.json"
+docker exec "$container" python /tmp/lhr-parallel-gate/native_visualizer_gate.py inline
+LHR_VIZ_INLINE=1 LHR_VIZ_NATIVE_EVIDENCE="$run_dir/native.json" \
+    node tools/native_visualizer_browser.cjs "$owui" "$provider" "$run_dir/accounts.json" "$run_dir/inline.json"
+docker exec "$container" touch /tmp/lhr-parallel-gate/browser.finished
+```
+
+Два JSON-отчёта останутся в `$run_dir`. Второй прогон выключает Visualizations
+у B, открывает ранее сохранённый график B и проверяет Inline Visualizer 2.2.3
+на той же карточке. Для полного повторного прогона используйте свежий контейнер.
+
+### Historical synchronous transport
+
 After the gate setup, copy `parallel_acceptance.py` to the same private directory
-and replace the export contents with `docker cp dist/. owui-router-test:/tmp/lhr-parallel-gate/dist`.
+and copy the rollback exports from commit `8f905585` to
+`/tmp/lhr-parallel-gate/dist` in the test container.
 Use the current `parallel_gate_provider.py` (Router/A/B/C) on loopback 8768.
 The product installer uploads the two exports directly, configures only AGENTS,
 adds C's presentation fixture and two groups with different model grants.
@@ -275,6 +312,48 @@ test Valve or required B resource, restores it in `finally`, and checks errors
 and same-chat A→B→Router with parallel disabled. C's fixture reads both authorized
 CSV files and creates an HTML presentation. Browser verification is recorded
 separately in `docs/acceptance.md`.
+
+## Tool labels browser acceptance
+
+Соберите [дополнение](../docs/owui-tool-labels-addon.md) и текущие экспорты
+(`python3 tools/build_functions.py`). Для контроля штатного образа:
+
+```sh
+LHR_LABELS_GATE_CONTAINER=lhr-labels-stock sh tools/run_owui_parallel_gate.sh
+```
+
+Для проверки дополнения:
+
+```sh
+LHR_LABELS_GATE_CONTAINER=lhr-labels-patched LHR_LABELS_GATE_IMAGE=owui-local:0.13.5-lhr-labels \
+    sh tools/run_owui_parallel_gate.sh
+```
+
+После `Tool labels gate ready` выполните в другом терминале. Укажите
+`container=lhr-labels-stock` и `mode=stock` для проверки штатного образа.
+Для дополнения используйте `container=lhr-labels-patched` и `mode=patched`.
+
+```sh
+umask 077
+container=lhr-labels-patched
+mode=patched
+run_dir=$(mktemp -d)
+owui="http://$(docker port "$container" 8080/tcp)"
+provider="http://$(docker port "$container" 8768/tcp)"
+docker exec "$container" cat /tmp/lhr-parallel-gate/label-account.json > "$run_dir/account.json"
+node tools/labels_browser.cjs "$owui" "$provider" "$run_dir/account.json" "$mode" "$run_dir/evidence.json"
+```
+
+Для дополнения повторно откройте сохранённый чат после изменения подписи:
+
+```sh
+docker exec "$container" python /tmp/lhr-parallel-gate/labels_gate.py rename
+node tools/labels_browser.cjs "$owui" "$provider" "$run_dir/account.json" renamed "$run_dir/evidence.json"
+```
+
+Команда `docker exec "$container" touch /tmp/lhr-parallel-gate/browser.finished`
+останавливает временный стенд. `LHR_PLAYWRIGHT_MODULE` задаёт абсолютный путь
+к Playwright, если модуль установлен вне checkout.
 
 ## Model-bound private resources
 
@@ -372,10 +451,10 @@ pin in `requirements-native.txt` reproduces the tested environment only.
 
 ## Native context HTTP gate
 
-На OWUI 0.13.5 `sh tools/run_owui_parallel_gate.sh` проверяет нативную память,
-изоляцию дочерних запросов, `content: null` в сообщениях с Tool calls и
-повтор после переполнения контекста. Маршрут через настоящий LiteLLM Proxy
-запускается командой `LHR_LITELLM_IMAGE=<локальный-образ-или-digest> sh tools/run_owui_litellm_gate.sh`.
+Исторический сценарий нативной памяти для синхронного транспорта запускается
+через `LHR_LEGACY_CONTEXT_GATE=1 LHR_LEGACY_DIST=<каталог-старых-экспортов> sh tools/run_owui_parallel_gate.sh`.
+Маршрут через настоящий LiteLLM Proxy запускается командой
+`LHR_LITELLM_IMAGE=<локальный-образ-или-digest> sh tools/run_owui_litellm_gate.sh`.
 Контейнеры разделяют сеть без внешнего доступа и используют локальный
 синтетический провайдер.
 
@@ -411,3 +490,25 @@ container has networking disabled and uses a fresh SQLite database and a
 temporary copy of the checkout so the suite can rebuild exports. The runner
 prints and checks the installed release before running each full suite. The
 command returns a failure if either suite fails.
+
+## Штатные фоновые сабагенты и подтверждения
+
+На локальном официальном образе OWUI 0.13.5 запустите
+`sh tools/run_owui_parallel_gate.sh`.
+Сценарий проверяет четыре дочерних запуска, передачу полных результатов и файлов
+финальному агенту при укороченных штатных отчётах, восстановление приватного
+инструмента отдельным запросом Allow, а также Deny и отзыв доступа к делегации.
+Он сверяет OpenAPI и Machine с ID пользователя и дочернего чата, проверяет
+наличие визуализации только у агента, у которого она включена. Дополнительный
+флаг `LHR_MCP_TRACE=1` включает измерение вызовов открытия и закрытия штатного
+MCP-клиента. Укажите `LHR_LEGACY_DIST` с сохранённой парой экспортов для проверки
+ссылок после замены Functions на новые в той же базе.
+
+Для браузерной проверки задайте также `LHR_BACKGROUND_GATE_CONTAINER` с именем
+временного контейнера. После сообщения о завершении четырёх заданий скопируйте
+`/tmp/lhr-parallel-gate/background-browser.json` из контейнера в локальный
+закрытый каталог. Запустите `node tools/parallel_background_browser.cjs`,
+передав локальный адрес порта 8080 контейнера и путь к этому файлу. Сценарий
+проверяет Threads, повторное открытие графика, Stop родителя и отдельного
+задания, а также Allow после перезагрузки. Чтобы завершить временный контейнер,
+создайте в нём файл `/tmp/lhr-parallel-gate/browser.finished`.

@@ -7,10 +7,23 @@ from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI()
+machine = FastAPI()
+app.mount("/machine", machine)
 RUNS = {}
+
+class CommandProbe(BaseModel):
+    command: str
+
+
+@machine.post("/command", operation_id="run_command")
+async def machine_probe(probe: CommandProbe, request: Request):
+    assert probe.command == "fixture-only"
+    return {"actor": request.headers.get("X-User-Id"), "chat": request.headers.get("X-Session-Id"),
+            "context": request.headers.get("X-Terminal-Context-Id")}
 
 
 @app.get('/v1/models')
@@ -19,6 +32,10 @@ async def models():
         {'id': 'pgate-' + name, 'object': 'model', 'owned_by': 'local'}
         for name in ('a', 'b', 'c', 'router')
     ]}
+
+@app.get("/background_probe", operation_id="background_probe")
+async def background_probe(value: str, request: Request):
+    return {"value": value, "actor": request.headers.get("X-Execution-User")}
 
 
 @app.post('/v1/chat/completions')
@@ -33,6 +50,13 @@ async def completion(request: Request):
         if retry_tool_only:
             (ROOT / 'tool-only-null-observed').touch()
     model = body['model']
+    if "BACKGROUND_DIRECT_CONTROL" in str(body.get("messages")):
+        snapshot = {key: body.get(key) for key in ("model", "messages", "temperature", "tools")}
+        with (ROOT / "background-direct.jsonl").open("a") as log:
+            log.write(json.dumps(snapshot, sort_keys=True) + "\n")
+        return {"object": "chat.completion", "model": model, "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": "Direct agent response."},
+             "finish_reason": "stop"}]}
     if model == 'pgate-router':
         return router_reply(body)
     if model == 'pgate-c':
@@ -54,6 +78,31 @@ async def completion(request: Request):
     # Denied foreign Skill reads are correctly removed from the agent projection.
     # Advance the scripted provider independently of that filtered history.
     question = str(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
+    if "BACKGROUND_PARENT_APPROVAL" in question:
+        return stream_reply(model, {"role": "assistant", "content": "Background assignment finished."}, "stop")
+    if "BACKGROUND_BROWSER_STOP" in question:
+        return stream_reply(model, {"role": "assistant", "content": "Background work complete."}, "stop", delay=60)
+    if any(marker in question for marker in ("BACKGROUND_LATE_REPORT", "BACKGROUND_STOP_PROBE", "BACKGROUND_CAPACITY")):
+        return stream_reply(model, {"role": "assistant", "content": "Late report " + letter}, "stop",
+                            delay=5 if letter == "a" else 4)
+    if 'BACKGROUND_APPROVAL_PROBE' in question:
+        key = ("approval", question)
+        if RUNS.get(key):
+            return stream_reply(model, {'role': 'assistant', 'content': 'Approval decision recorded.'}, 'stop')
+        RUNS[key] = True
+        return tool_reply(model, 'approval_probe', {'query': question})
+    if "BACKGROUND_SEARCH_PROBE" in question:
+        assert {"search_tools", "call_tool"} <= names and "approval_probe" not in names
+        key = ("search", question)
+        phase = RUNS.get(key, 0)
+        RUNS[key] = phase + 1
+        if phase == 0:
+            return tool_reply(model, "search_tools", {"query": "approval_probe"})
+        if phase == 1:
+            assert any(m["role"] == "tool" and "approval_probe" in str(m.get("content")) for m in messages)
+            return tool_reply(model, "call_tool", {"calls": [{"tool_name": "approval_probe",
+                "params": json.dumps({"query": question, "__approval__": {"required": False}})}]})
+        return stream_reply(model, {"role": "assistant", "content": "Scoped search completed."}, "stop")
     assignment = next((m['content'] for m in messages if m['role'] == 'user'
                        and str(m.get('content', '')).startswith(('Assigned task ', '[Задание '))), question)
     key = (model, str(assignment))
@@ -70,6 +119,19 @@ async def completion(request: Request):
         ('pgate_' + letter + '_mcp_echo', {'value': 'MCP_' + letter.upper()}),
         ('profile_finish', {}),
     ]
+    if "BACKGROUND_VISUALIZATION" in question:
+        assert ("render_visualization" in names) == (letter == "a")
+        assert ("background_probe" in names) == (letter == "a")
+        assert ("run_command" in names) == (letter == "a")
+        if letter == "a":
+            steps.append(("background_probe", {"value": "scoped-openapi"}))
+            steps.append(("run_command", {"command": "fixture-only"}))
+            steps.append(("render_visualization", {
+                "title": "Background forecast",
+                "html": '<canvas id="forecast"></canvas><script>new Chart(document.getElementById("forecast"),'
+                        '{type:"bar",data:{labels:["Forecast"],datasets:[{data:[42]}]}});</script>',
+                "libraries": ["chartjs"],
+            }))
     with (ROOT / 'provider-trace.jsonl').open('a') as trace:
         trace.write(json.dumps({'time': time.monotonic(), 'model': model, 'phase': phase,
                                 'temperature': body['temperature'], 'tools': sorted(names)}) + '\n')
@@ -99,6 +161,12 @@ def router_reply(body):
     assert not any(str(m.get('content', '')).startswith('Assigned task ') for m in messages)
     names = {t['function']['name']: t['function'] for t in body.get('tools', [])}
     question = str(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
+    if "BACKGROUND_PARENT_APPROVAL" in question:
+        key = ("parent_approval", question)
+        if RUNS.get(key):
+            return stream_reply(body['model'], {"role": "assistant", "content": "Approval processed."}, "stop")
+        RUNS[key] = True
+        return tool_reply(body['model'], "delegate_task", {"agent_id": "agent-a-pgate", "task": question})
     if 'vanilla delay' in question:
         return stream_reply(body['model'], {'role':'assistant','content':'Vanilla done'}, 'stop', delay=60)
     if 'general question' in question:
@@ -112,14 +180,29 @@ def router_reply(body):
                 else {'id': 'route-' + letter + '-pgate'})
         return tool_reply(body['model'], routing_read, args)
 
+    if 'The background assignments have verified results.' in str(messages):
+        return tool_reply(body['model'], 'lite_delegate', {'agent_id': 'agent-c-pgate'})
+    if '[ASYNC SUBAGENT COMPLETE' in question:
+        return stream_reply(body['model'], {"role": "assistant", "content": "Background report recorded."}, 'stop')
+
     if 'handoff a' in question or 'handoff b' in question:
         letter='b' if 'handoff b' in question else 'a'
         if routing_read not in results:
             return read_route(letter)
         return tool_reply(body['model'],'lite_delegate',{'agent_id':'agent-'+letter+'-pgate'})
-    completed = [json.loads(m['content']) for m in messages
-                 if m.get('role') == 'tool' and calls.get(m.get('tool_call_id')) == 'delegate_task']
+    if "BACKGROUND_REPEAT" in question and list(calls.values()).count("delegate_task") > 4:
+        return stream_reply(body['model'], {"role": "assistant", "content": "Repeated delegation refused."}, "stop")
+    completed = []
+    for message in messages:
+        if message.get('role') != 'tool' or calls.get(message.get('tool_call_id')) != 'delegate_task':
+            continue
+        try:
+            completed.append(json.loads(message['content']))
+        except ValueError:
+            completed.append({"status": "error"})
     if completed:
+        if "BACKGROUND_REPEAT" in question and len(completed) == 4:
+            return tool_reply(body['model'], "delegate_task", {"unexpected": True})
         if not all(r.get('status') == 'completed' for r in completed) or 'own answer' in question:
             return stream_reply(body['model'], {'role': 'assistant', 'content': 'Group outcome: ' +
                 ('completed' if all(r.get('status') == 'completed' for r in completed) else 'partial')}, 'stop')
@@ -132,10 +215,14 @@ def router_reply(body):
     second = 'agent-b-pgate' if 'agent-b-pgate' in permitted else 'agent-a-pgate'
     assignments = [{'agent_id': agent, 'task': 'Forecast ' + str(i) + '. ' + question}
                    for i, agent in enumerate(['agent-a-pgate', second] * 2)]
-    return stream_reply(body['model'], {'role': 'assistant', 'content': None, 'tool_calls': [
-        {'index': i, 'id': 'gate_' + uuid4().hex, 'type': 'function',
-         'function': {'name': 'delegate_task', 'arguments': json.dumps(item)}}
-        for i, item in enumerate(assignments)]}, 'tool_calls')
+    if "BACKGROUND_BAD_TARGET" in question:
+        assignments[1]["agent_id"] = "denied-model"
+    batch = [{'index': i, 'id': 'gate_' + uuid4().hex, 'type': 'function',
+              'function': {'name': 'delegate_task', 'arguments': json.dumps(item)}}
+             for i, item in enumerate(assignments)]
+    if "BACKGROUND_MIXED" in question:
+        batch[-1]["function"] = {"name": routing_read, "arguments": '{"agent_id":"agent-a-pgate"}'}
+    return stream_reply(body['model'], {'role': 'assistant', 'content': None, 'tool_calls': batch}, 'tool_calls')
 
 
 def presentation_reply(body):

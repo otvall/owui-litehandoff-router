@@ -147,6 +147,8 @@ class CompletionContext:
                                           action="lite_prompt_usage")
 
         async def record_outcome(status):
+            if not self.target and self.state.get("background_model_id") and self.state.get("chat_id"):
+                await self.adapter.attest_background_calls(self.user, self.state)
             await record_routing_event(self.adapter, self.state, self.user, "execution", status, self.target)
 
         usage_handler = record_usage if self.target or self.summary else None

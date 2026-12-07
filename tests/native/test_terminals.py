@@ -58,6 +58,8 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.data={"id":self.identifier,"url":self.connection["url"],"specs":[
             {"name":n,"description":"Terminal operation","parameters":{"type":"object","properties":{}}}
             for n in ("run_command","read_file","display_file","read_user_terminal","send_user_terminal_input")]}
+        self.data["openapi"] = {"paths": {"/command": {"post": {"operationId": "run_command",
+                                                                "summary": "Run a terminal command"}}}}
         modern = hasattr(tools, "get_machines")
         self.servers_api = "get_machines" if modern else "get_terminal_servers"
         self.config_key = "machines.connections" if modern else "terminal_server.connections"
@@ -101,6 +103,8 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         prefix = "machine:" if hasattr(tools, "get_machines") else "terminal:"
         self.assertEqual(loaded["run_command"]["tool_id"], prefix + self.identifier)
         self.assertEqual(loaded["run_command"]["type"],"terminal")
+        self.assertEqual(loaded["run_command"]["tool_labels"], {"name": "Run a terminal command"})
+        self.assertNotIn("tool_labels", loaded["read_file"])
         self.assertEqual(set(loaded["display_file"]["spec"]["parameters"]["properties"]),
                          {"path", "page", "inline"})
         with patch.object(tools,"ENABLE_TOOL_SERVERS",False):
@@ -345,7 +349,7 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         from open_webui.models.access_grants import AccessGrants
         from open_webui.models.config import Config
         from open_webui.utils import tools
-        from lite_handoff_router.parallel import prepare_worker,run_registry,PARALLEL_TICKET
+        from lite_handoff_router.background import TICKET, pending_assignments, prepare_background_worker
         from lite_handoff_router.model_execution import prepare_model
         from lite_handoff_router.runtime import begin,SCOPE_KEY
 
@@ -361,6 +365,7 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.app.state.MODELS[identifier]={"id":identifier,"owned_by":"openai","info":row.model_dump()}
         self.app.state.MODELS={}
         await model(router)
+        await model("service")
         await model(a,self.identifier)
         await model(b,other["id"])
         await model(c)
@@ -377,17 +382,17 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
             child,mid,ticket=str(uuid4()),str(uuid4()),uuid4().hex
             await Chats.insert_new_chat(child,self.one.id,ChatForm(chat={"title":"Terminal child",
                 "history":{"currentId":mid,"messages":{}}}),internal_meta={"internal":True,"type":"subagent",
-                "parent_chat_id":parent,"parent_message_id":message})
+                "mode":"background","delegation_id":ticket,"parent_chat_id":parent,"parent_message_id":message})
             request=Request({"type":"http","app":self.app,"headers":[]})
             request.state.internal=True
-            request.state.chat_context={PARALLEL_TICKET:ticket}
-            run_registry(request)[ticket]={"user_id":self.one.id,"parent_chat_id":parent,"parent_message_id":message,
+            request.state.chat_context={TICKET:ticket}
+            pending_assignments(request)[ticket]={"user_id":self.one.id,"parent_chat_id":parent,"parent_message_id":message,
                 "router_id":router,"agent_id":agent,"registry_entry":{"skill_id":skill_id},
-                "files":[],"input":[{"role":"user","content":"Own task"}],"bound":AsyncMock()}
+                "model_id":"service","context_policy":{},"routing_skill_id":""}
             metadata={"chat_id":child,"message_id":mid,"terminal_id":"parent-selection"}
-            body={"model":router,"messages":[]}
+            body={"model":"service","messages":[{"role":"user","content":"Own task"}]}
             try:
-                self.assertTrue(await prepare_worker(self.adapter,request,body,metadata,self.one))
+                self.assertTrue(await prepare_background_worker(self.adapter,request,body,metadata,self.one,"service"))
                 draft,loaded=await prepare_model(self.adapter,request,body,self.one,metadata,
                     request.scope[SCOPE_KEY],"unused",{},target=agent)
                 if agent==c:
@@ -397,7 +402,7 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
                     await loaded["run_command"]["callable"](command=agent)
                 return child
             finally:
-                run_registry(request).pop(ticket,None)
+                pending_assignments(request).pop(ticket,None)
         servers=AsyncMock(return_value=[self.data,{**self.data,"id":other["id"]}])
         with patch.object(tools,self.servers_api,servers),patch.object(tools,"execute_tool_server",side_effect=transport):
             children=await asyncio.gather(worker(a),worker(b),worker(c),worker(a))

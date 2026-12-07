@@ -1,0 +1,271 @@
+diff --git a/backend/open_webui/utils/middleware.py b/backend/open_webui/utils/middleware.py
+index c76319d..094ad5d 100644
+--- a/backend/open_webui/utils/middleware.py
++++ b/backend/open_webui/utils/middleware.py
+@@ -181,6 +181,7 @@ from open_webui.utils.tool_calling import (
+     add_tool_call_metadata,
+     final_answer_payload,
+     prepare_tool_call,
++    snapshot_tool_labels,
+     recover_tool_calls,
+     set_tool_call_metadata,
+     split_tool_calls,
+@@ -3219,6 +3220,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
+     """Execute a resolved call; resumed approvals use the same validation and loop policy."""
+     name = tool_call.get('name', '')
+     tool = metadata.get('tools', {}).get(name)
++    snapshot_tool_labels(tool_call, tool)
+     error = (
+         prepare_tool_call(
+             tool_call,
+@@ -5055,6 +5057,12 @@ async def streaming_chat_response_handler(response, ctx):
+                                     elif response_data_type == 'response.completed':
+                                         finish_reason = data.get('response', {}).get('status', 'completed')
+                                     response_data_is_delta = response_data_type.endswith('.delta')
++                                    response_items = [data.get('item'), *(data.get('response', {}).get('output') or [])]
++                                    for response_item in response_items:
++                                        if isinstance(response_item, dict) and response_item.get('type') == 'function_call':
++                                            response_item.pop('fixed_display_labels', None)
++                                            response_item.pop('display_labels', None)
++                                            snapshot_tool_labels(response_item, metadata.get('tools', {}).get(response_item.get('name')))
+                                     output, response_metadata = handle_responses_streaming_event(data, output)
+ 
+                                     if not response_data_is_delta:
+@@ -5299,7 +5307,9 @@ async def streaming_chat_response_handler(response, ctx):
+                                                     if func.get('name', item.get('name', '')) != item.get('name'):
+                                                         stream_size = 0
+                                                         tool_name_changed = True
+-                                                    item['name'] = func.get('name', item.get('name', ''))
++                                                    if func.get('name', item['name']) != item['name']:
++                                                        item['name'] = func['name']
++                                                        snapshot_tool_labels(item, metadata.get('tools', {}).get(item['name']), resolved=True)
+                                                     item['arguments'] = func.get('arguments', item.get('arguments', ''))
+                                                     item['status'] = 'in_progress'
+                                                 else:
+@@ -5312,6 +5322,7 @@ async def streaming_chat_response_handler(response, ctx):
+                                                         'arguments': '',
+                                                         'status': 'in_progress',
+                                                     }
++                                                    snapshot_tool_labels(item, metadata.get('tools', {}).get(item['name']))
+                                                     output.append(item)
+                                                     output_by_call_id[call_id] = (output_index, item)
+                                                     await emit_response_completion_event(
+@@ -5762,16 +5773,16 @@ async def streaming_chat_response_handler(response, ctx):
+                             output = [item for item in output if item not in text_items]
+                             content_parts[:] = [get_output_text(full_output())]
+                             for call in recovered:
+-                                output.append(
+-                                    {
+-                                        'type': 'function_call',
+-                                        'id': call['id'],
+-                                        'call_id': call['id'],
+-                                        **call['function'],
+-                                        'status': 'in_progress',
+-                                        'recovered_from_text': True,
+-                                    }
+-                                )
++                                item = {
++                                    'type': 'function_call',
++                                    'id': call['id'],
++                                    'call_id': call['id'],
++                                    **call['function'],
++                                    'status': 'in_progress',
++                                    'recovered_from_text': True,
++                                }
++                                snapshot_tool_labels(item, metadata.get('tools', {}).get(item['name']))
++                                output.append(item)
+                             await event_emitter(
+                                 {
+                                     'type': 'chat:completion',
+@@ -5942,6 +5953,7 @@ async def streaming_chat_response_handler(response, ctx):
+                             status='failed' if error else item.get('status', 'in_progress'),
+                         )
+                         tool = metadata.get('tools', {}).get(item['name'])
++                        snapshot_tool_labels(item, tool, resolved=True)
+                         error = error or (
+                             prepare_tool_call(
+                                 item,
+diff --git a/backend/open_webui/utils/tool_calling.py b/backend/open_webui/utils/tool_calling.py
+index 7a7bb9d..33c4b97 100644
+--- a/backend/open_webui/utils/tool_calling.py
++++ b/backend/open_webui/utils/tool_calling.py
+@@ -20,6 +20,21 @@ INCOMPLETE_CALL_ERROR = (
+ )
+ 
+ 
++def snapshot_tool_labels(call, tool, *, resolved=False):
++    """Copy fixed display text to a structured call owned by the server."""
++    if not resolved and call.get('fixed_display_labels'):
++        return
++    if call.pop('fixed_display_labels', False):
++        call.pop('display_labels', None)
++    labels = (tool or {}).get('tool_labels')
++    if isinstance(labels, dict) and labels:
++        call['fixed_display_labels'] = True
++        call['display_labels'] = {
++            key: value.strip() for key in ('name', 'running', 'completed')
++            if isinstance(value := labels.get(key), str) and value.isprintable() and 0 < len(value.strip()) <= 120
++        }
++
++
+ def add_tool_call_metadata(tools, *, labels=False, approval=False, language='English'):
+     """Extend request-local schemas; markers identify metadata owned by the application."""
+     for name, tool in list(tools.items()):
+@@ -33,7 +48,8 @@ def add_tool_call_metadata(tools, *, labels=False, approval=False, language='Eng
+             continue
+         properties = schema.get('properties', {})
+         injected, markers = {}, {}
+-        if labels and not tool.get('hidden') and not tool.get('display_labels') and '__labels__' not in properties:
++        if (labels and not tool.get('hidden') and not tool.get('display_labels')
++                and not tool.get('tool_labels') and '__labels__' not in properties):
+             injected['__labels__'] = {
+                 'type': 'object',
+                 'description': (
+@@ -310,7 +326,9 @@ def prepare_tool_call(call, schema=None, *, display_labels=False, approval_revie
+     original_arguments = call.get('arguments', '{}')
+     try:
+         arguments = dict(parse_arguments(original_arguments))
+-        if display_labels and '__labels__' in arguments:
++        if call.get('fixed_display_labels'):
++            arguments.pop('__labels__', None)
++        elif display_labels and '__labels__' in arguments:
+             labels = arguments.pop('__labels__')
+             call.pop('display_labels', None)
+             if isinstance(labels, dict) and all(
+diff --git a/src/lib/components/chat/Messages/ResponseMessage.svelte b/src/lib/components/chat/Messages/ResponseMessage.svelte
+index d4384ab..f4f230d 100644
+--- a/src/lib/components/chat/Messages/ResponseMessage.svelte
++++ b/src/lib/components/chat/Messages/ResponseMessage.svelte
+@@ -87,6 +87,9 @@
+ 		statusHistory?: {
+ 			done: boolean;
+ 			action: string;
++			agent_id?: string;
++			agent_name?: string;
++			call_id?: string;
+ 			description: string;
+ 			urls?: string[];
+ 			query?: string;
+@@ -94,6 +97,9 @@
+ 		status?: {
+ 			done: boolean;
+ 			action: string;
++			agent_id?: string;
++			agent_name?: string;
++			call_id?: string;
+ 			description: string;
+ 			urls?: string[];
+ 			query?: string;
+@@ -229,6 +235,17 @@
+ 
+ 	$: parentMessage = history.messages[message?.parentId];
+ 	$: statusEntries = message?.statusHistory ?? [...(message?.status ? [message?.status] : [])];
++	$: confirmedHandoff = statusEntries.findLast(
++		(status) => status.action === 'handoff' && status.done &&
++			typeof status.call_id === 'string' && status.call_id &&
++			typeof status.agent_id === 'string' && status.agent_id &&
++			typeof status.agent_name === 'string' && status.agent_name
++	);
++	$: displayOutput = message.output?.map((item) => {
++		if (item.type !== 'function_call' || item.name !== 'lite_delegate' ||
++			!item.fixed_display_labels || item.call_id === confirmedHandoff?.call_id) return item;
++		return { ...item, display_labels: { ...item.display_labels, completed: item.display_labels?.running } };
++	});
+ 	$: hasVisibleStatus =
+ 		(model?.info?.meta?.capabilities?.status_updates ?? true) &&
+ 		statusEntries.length > 0 &&
+@@ -773,8 +790,8 @@
+ 							{localizedModelName}
+ 						</span>
+ 					</Tooltip>
+-					{#if showSelectedModel}
+-						<span class="truncate text-base-500">{selectedModelName}</span>
++					{#if confirmedHandoff || showSelectedModel}
++						<span class="truncate text-base-500">{confirmedHandoff?.agent_name ?? selectedModelName}</span>
+ 					{/if}
+ 				</Name>
+ 			{/if}
+@@ -967,7 +984,7 @@
+ 									{onOpenArtifacts}
+ 									messageId={message.id}
+ 									content={message.content ?? ''}
+-									output={message.output}
++									output={displayOutput}
+ 									sources={citationSources}
+ 									floatingButtons={message?.done &&
+ 										!readOnly &&
+diff --git a/src/lib/components/chat/Messages/builtinToolLabels.ts b/src/lib/components/chat/Messages/builtinToolLabels.ts
+index 9838505..12a977f 100644
+--- a/src/lib/components/chat/Messages/builtinToolLabels.ts
++++ b/src/lib/components/chat/Messages/builtinToolLabels.ts
+@@ -193,12 +193,16 @@ const labels = (t: Translate, name: string): Labels | null => {
+  */
+ export function toolCallLabel(
+ 	attributes:
+-		| { name?: string; tool_id?: string; display_label?: string; running_label?: string }
++		| { name?: string; tool_id?: string; display_label?: string; running_label?: string; fixed_label?: string }
+ 		| undefined,
+ 	done: boolean,
+ 	failed: boolean,
+ 	t: Translate
+ ): string {
++	if (attributes?.fixed_label) {
++		const phaseLabel = done ? attributes.display_label : attributes.running_label;
++		return (failed ? attributes.fixed_label : phaseLabel) || attributes.fixed_label;
++	}
+ 	const name = attributes?.name ?? '';
+ 	const fixed = name && attributes?.tool_id === `builtin:${name}` ? labels(t, name) : null;
+ 	return (
+diff --git a/src/lib/components/chat/Messages/structuredOutput.ts b/src/lib/components/chat/Messages/structuredOutput.ts
+index 18d173d..54fdff6 100644
+--- a/src/lib/components/chat/Messages/structuredOutput.ts
++++ b/src/lib/components/chat/Messages/structuredOutput.ts
+@@ -14,7 +14,8 @@ export type OutputItem = {
+ 	call_id?: string;
+ 	name?: string;
+ 	display_label?: string;
+-	display_labels?: { running?: string; completed?: string };
++	display_labels?: { name?: string; running?: string; completed?: string };
++	fixed_display_labels?: boolean;
+ 	status?: string;
+ 	hidden?: boolean;
+ 	tool_id?: string;
+@@ -43,6 +44,7 @@ export type OutputDetailToken = {
+ 		type: string;
+ 		id?: string;
+ 		name?: string;
++		fixed_label?: string;
+ 		tool_id?: string;
+ 		display_label?: string;
+ 		running_label?: string;
+@@ -259,6 +261,9 @@ export function buildToolCallToken(
+ 			type: 'tool_calls',
+ 			id: callId,
+ 			name,
++			fixed_label: item.fixed_display_labels
++				? item.display_labels?.name || item.display_labels?.running || item.display_labels?.completed
++				: undefined,
+ 			// Only server-set builtin ids get fixed labels; a user tool may share a builtin's name.
+ 			tool_id: item.tool_type === 'builtin' ? item.tool_id : undefined,
+ 			running_label:
+diff --git a/src/lib/components/common/ToolCallDisplay.svelte b/src/lib/components/common/ToolCallDisplay.svelte
+index d8787d8..6da4594 100644
+--- a/src/lib/components/common/ToolCallDisplay.svelte
++++ b/src/lib/components/common/ToolCallDisplay.svelte
+@@ -35,6 +35,7 @@
+ 		name?: string;
+ 		tool_id?: string;
+ 		display_label?: string;
++		fixed_label?: string;
+ 		running_label?: string;
+ 		arguments?: string;
+ 		result?: string;
+@@ -168,7 +169,7 @@
+ 	$: isPreparing = !isDone && !isRejected && !needsApproval && !needsInput && !isExecuting;
+ 	$: isActive = isPreparing || isExecuting;
+ 	$: isError = attributes?.status === 'failed' || (isDone && isToolResultError(result));
+-	$: toolName = view ? agentViewName(view) : attributes.name;
++	$: toolName = view ? agentViewName(view) : attributes.fixed_label || attributes.name;
+ 	// Literal keys so the i18n parser picks them up.
+ 	const viewText = (kind: AgentView['kind'], done: boolean, NAME: string) => {
+ 		switch (kind) {

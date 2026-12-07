@@ -8,22 +8,10 @@ import test_parallel_context as context
 
 
 class NativeContextTest(context.NativeParallelContextTest):
-    async def handle_child(self, request, form_data, user):
-        if not getattr(self, "child_native", False):
-            return await super().handle_child(request, form_data, user)
-        from open_webui.utils.middleware import hidden_tool_result
-        from open_webui.utils.misc import convert_output_to_messages
-        metadata = {"user_id": user.id, "chat_id": form_data["chat_id"], "message_id": form_data["id"],
-                    "session_id": form_data["session_id"], "params": form_data["params"],
-                    "files": form_data["files"], "internal": True, "features": {"memory": True}}
-        request.state.metadata = metadata
-        form_data["metadata"] = metadata
-        await self.preparation.inlet(form_data, request, user.model_dump(), metadata)
-        output = hidden_tool_result("recall_memories", "CHILD_NATIVE_MEMORY_" + metadata["chat_id"])
-        metadata["initial_output"] = output
-        form_data["messages"] += convert_output_to_messages(output, raw=True)
-        self.children.append(request)
-        await self.run_loop(request, form_data, user, metadata)
+    def route_to_agent(self, payload):
+        if not context.work_results(payload["messages"]):
+            return "read_routing_profile", {"agent_id": self.agent}
+        return "lite_delegate", {"agent_id": self.agent}
 
     async def attest(self, name, content, actor=None):
         from open_webui.utils import middleware
@@ -80,11 +68,11 @@ class NativeContextTest(context.NativeParallelContextTest):
         from open_webui.utils import chat, middleware
         from open_webui.utils.misc import convert_output_to_messages
 
-        self.final_handoff = True
-        self.child_native = True
-        self.assignments = [{"agent_id": self.agent, "task": "First independent task"},
-                            {"agent_id": self.agent, "task": "Second independent task"}]
+        self.routing_plan = self.route_to_agent
         body, metadata = await self.parent("PARENT_REQUEST: use my current preferences")
+        self.request.scope["lite_handoff_router"]["parallel"].update(status="completed", results=[
+            {"agent_id": self.agent, "files": [], "result": "Verified independent forecast"},
+        ])
         metadata["features"] = {"memory": True}
         output = middleware.hidden_tool_result("recall_memories", "NATIVE_CURRENT_USER_MEMORY")
         # Model the server preprocessing boundary, never a provider tool call.
@@ -95,21 +83,7 @@ class NativeContextTest(context.NativeParallelContextTest):
             await self.run_loop(self.request, body, self.user, metadata)
         destination = next(p for p in self.seen
                            if p["chat_id"] == metadata["chat_id"] and p["model"] == self.agent)
-        self.assertEqual(len(self.children), 2)
-        for child in self.children:
-            child_state = child.scope["lite_handoff_router"]
-            child_id = child_state["chat_id"]
-            self.assertEqual(child_state["native_context"]["identity"][2], child_id)
-            own = [p for p in self.seen if p["chat_id"] == child_id]
-            self.assertTrue(own)
-            for payload in own:
-                self.assertIn("CHILD_NATIVE_MEMORY_" + child_id, str(payload["messages"]))
-                self.assertNotIn("NATIVE_CURRENT_USER_MEMORY", str(payload["messages"]))
-                for other in self.children:
-                    other_id = other.scope["lite_handoff_router"]["chat_id"]
-                    if other_id != child_id:
-                        self.assertNotIn("CHILD_NATIVE_MEMORY_" + other_id, str(payload["messages"]))
-        self.assertNotIn("CHILD_NATIVE_MEMORY_", str(destination["messages"]))
+        self.assertIn("Verified independent forecast", str(destination["messages"]))
         self.assertIn("NATIVE_CURRENT_USER_MEMORY", str(destination["messages"]),
                       "Current native user memory disappeared at final handoff")
         self.assertIn("AGENT_OWN_SYSTEM", str(destination["messages"]))
@@ -163,8 +137,7 @@ class NativeContextTest(context.NativeParallelContextTest):
     async def test_native_skills_catalog_does_not_expand_effective_scope(self):
         from open_webui.utils import chat, middleware
         from open_webui.utils.misc import convert_output_to_messages
-        self.final_handoff = True
-        self.assignments = [{"agent_id": self.agent, "task": "one"}, {"agent_id": self.agent, "task": "two"}]
+        self.routing_plan = self.route_to_agent
         body, metadata = await self.parent("PARENT_REQUEST: native skill catalog")
         output = middleware.hidden_tool_result("list_available_skills", "FOREIGN_SKILL_DESCRIPTION_AND_INSTRUCTIONS")
         metadata["initial_output"] = output
@@ -267,8 +240,7 @@ class NativeContextTest(context.NativeParallelContextTest):
         from open_webui.utils import chat, middleware
         from open_webui.utils.misc import convert_output_to_messages
         from open_webui.utils.plugin import get_functions_cache
-        self.final_handoff = True
-        self.assignments = [{"agent_id": self.agent, "task": "one"}, {"agent_id": self.agent, "task": "two"}]
+        self.routing_plan = self.route_to_agent
         model = await Models.get_model_by_id(self.router)
         export = get_functions_cache(self.request)[model.base_model_id]
         adapter_type = export.pipe.__func__.__globals__["OWUIAdapter"]
@@ -299,5 +271,5 @@ class NativeContextTest(context.NativeParallelContextTest):
 
 
 def load_tests(loader, tests, pattern):
-    # Do not rerun the inherited worker suite when discovering this module.
+    # Do not rerun the inherited router cases when discovering this module.
     return unittest.TestSuite(NativeContextTest(name) for name in NativeContextTest.__dict__ if name.startswith("test_"))

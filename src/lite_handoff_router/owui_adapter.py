@@ -3,14 +3,13 @@
 import asyncio
 from copy import deepcopy
 import hashlib
-from inspect import signature
 import json
 import logging
-from time import time
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from .binding import bind_tool_context
+from .background import BINDING, READY, background_results
 from .context_policy import summary_model_id
 from .capabilities import MCP_CLOSE_TIMEOUT, bounded_tool_name
 from .native_context import scoped_knowledge_result
@@ -21,6 +20,7 @@ from .registry import ids
 from .routing_trace import ROUTING_TRACE, routing_trace_signature
 from .provider_errors import provider_error
 from .summary_response import SummaryGenerationError, summary_response_text
+from .tool_labels import openapi_tool_labels, tool_label_operations, tool_labels
 
 
 def as_dict(value):
@@ -236,7 +236,7 @@ class OWUIAdapter:
 
     async def tools(self, request, ids, user, extra):
         from open_webui.models.tools import Tools
-        from open_webui.utils.plugin import get_tools_cache, get_tool_contents_cache
+        from open_webui.utils.plugin import extract_frontmatter, get_tools_cache, get_tool_contents_cache
 
         actor = await self.user(extra["__user__"]["id"])
         local = [identifier for identifier in ids if not identifier.startswith("server:")]
@@ -259,6 +259,8 @@ class OWUIAdapter:
             if hasattr(module, "UserValves"):
                 values = await Tools.get_user_valves_by_id_and_user_id(identifier, actor.id)
                 injection["valves"] = module.UserValves(**values)
+            frontmatter = extract_frontmatter(row.content)
+            operations = tool_label_operations(frontmatter)
             for stored in row.specs:
                 spec = deepcopy(stored)
                 properties = spec.get("parameters", {}).get("properties", {})
@@ -269,7 +271,8 @@ class OWUIAdapter:
                         value["type"] = "string"
                 name = spec["name"]
                 function = getattr(module, name)
-                tool = {"tool_id": identifier, "spec": spec, "metadata": {
+                tool = {"tool_id": identifier, "spec": spec, **tool_labels(frontmatter, operations.get(name, {})),
+                        "metadata": {
                     "file_handler": bool(getattr(module, "file_handler", False)),
                     "citation": bool(getattr(module, "citation", False))},
                     "callable": await self.bind(function, {**extra, "__id__": identifier, "__user__": injection})}
@@ -368,10 +371,12 @@ class OWUIAdapter:
             return invoke
 
         result = {}
+        labels = openapi_tool_labels(data, tools.OPENAPI_HTTP_METHODS)
         for spec in data.get("specs", []):
             name = spec["name"]
             if allowed(name, connection):
                 result[name] = {"tool_id": identifier, "type": "external",
+                    **labels.get(name, {}),
                     "spec": tools.clean_openai_tool_schema(deepcopy(spec)),
                     "callable": await self.bind(operation(name), {})}
         return result
@@ -523,6 +528,7 @@ class OWUIAdapter:
             return invoke
 
         result = {}
+        labels = openapi_tool_labels(data, tools.OPENAPI_HTTP_METHODS)
         for spec in data["specs"]:
             name = spec["name"]
             if name in {"read_user_terminal", "send_user_terminal_input"}:
@@ -535,6 +541,7 @@ class OWUIAdapter:
                 schema["description"] = schema.get("description", "") + "\n\nThe current working directory is: " + cwd
             prefix = "machine:" if hasattr(tools, "get_machines") else "terminal:"
             result[name] = {"tool_id": prefix + identifier, "type": "terminal", "spec": schema,
+                            **labels.get(name, {}),
                             "callable": await self.bind(operation(name), {})}
         if not result:
             raise ValueError("Required model terminal has no permitted server Tools: " + identifier)
@@ -655,8 +662,6 @@ class OWUIAdapter:
         if ("subagents" in permissions.get("features", {}) and user.role != "admin"
                 and not await has_permission(user.id, "features.subagents", await Config.get("user.permissions"))):
             return "Parallel tasks require OWUI permission to use sub-agents"
-        if metadata.get("params", {}).get("tool_approval_mode", "full") != "full":
-            return "Parallel tasks cannot resume tool approval pauses; use a supported approval policy"
         parent = await Chats.get_chat_by_id(metadata["chat_id"])
         if not parent or parent.user_id != user.id or (parent.meta or {}).get("internal"):
             return "Parallel tasks require an owned saved main chat"
@@ -682,87 +687,182 @@ class OWUIAdapter:
         return {"type": "file", "id": row["id"], "name": (row.get("meta") or {}).get("name") or row["filename"],
                 "url": "/api/v1/files/" + row["id"] + "/content"}
 
-    async def native_delegate(self, request, user, metadata, task, file_ids):
-        from open_webui.utils.subagents import delegate
-
-        if "background" in signature(delegate).parameters:
-            return await delegate(task, "", False, request=request, user_data=user.model_dump(),
-                                  metadata=metadata, file_ids=file_ids,
-                                  parent_chat_id=metadata["chat_id"],
-                                  parent_message_id=metadata["message_id"])
-        return await self.run_native_child(request, user, metadata, task)
-
-    async def run_native_child(self, request, user, metadata, task):
-        from open_webui.models.chats import ChatForm, Chats
-        from open_webui.models.config import Config
-        from open_webui.socket.main import sio
-        from open_webui.tasks import create_task
-        from open_webui.utils.subagents import _build_request
-
-        config = await Config.get_many("subagents.max_concurrent", "subagents.max_iterations")
-        limit = config.get("subagents.max_concurrent")
-        semaphore = None
-        if limit and limit > 0:
-            state = request.app.state
-            if not hasattr(state, "lite_handoff_worker_slots"):
-                state.lite_handoff_worker_slots = asyncio.Semaphore(limit)
-            semaphore = state.lite_handoff_worker_slots
-            await semaphore.acquire()
-        try:
-            child_request = await _build_request(request, user.id, internal=True)
-            child_request.state.chat_context = deepcopy(metadata["chat_context"])
-            child_request.state.max_tool_call_iterations = config.get("subagents.max_iterations")
-            chat_id, user_id, reply_id, task_id = (str(uuid4()) for _ in range(4))
-            model = metadata["model_id"]
-            files = deepcopy(metadata["files"])
-            timestamp = int(time())
-            prompt = {"id": user_id, "role": "user", "content": task, "parentId": None,
-                      "childrenIds": [reply_id], "models": [model], "timestamp": timestamp,
-                      "files": files}
-            reply = {"id": reply_id, "role": "assistant", "content": "", "parentId": user_id,
-                     "childrenIds": [], "model": model, "timestamp": timestamp, "done": False}
-            chat = await Chats.insert_new_chat(
-                chat_id, user.id, ChatForm(chat={"id": chat_id, "title": " ".join(task.split())[:60],
-                    "models": [model], "files": files,
-                    "history": {"currentId": reply_id, "messages": {user_id: prompt, reply_id: reply}}}),
-                internal_meta={"internal": True, "type": "subagent", "parent_chat_id": metadata["chat_id"],
-                               "parent_message_id": metadata["message_id"], "delegation_id": task_id,
-                               "mode": "foreground"},
-            )
-            if not chat:
-                raise ValueError("Failed to create sub-agent chat")
-            if child_created := metadata.get("child_created"):
-                await child_created(chat_id, reply_id)
-            body = {"model": model, "params": deepcopy(metadata["chat_context"].get("params", {})),
-                    "messages": [{"role": "user", "content": task}], "chat_id": chat_id,
-                    "id": reply_id, "parent_id": None, "user_message": prompt, "stream": True,
-                    "session_id": metadata.get("session_id") or "subagent:" + chat_id,
-                    "background_tasks": {}, "files": files}
-
-            async def execute():
-                await sio.emit("events", {"chat_id": metadata["chat_id"], "data": {"type": "chat:children"}},
-                               room="user:" + user.id)
-                await request.app.state.CHAT_COMPLETION_HANDLER(child_request, body, user=user)
-
-            _, child_task = await create_task(request.app.state.redis, execute(), id=chat_id, task_id=task_id)
-            try:
-                await child_task
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
-                await Chats.upsert_message_to_chat_by_id_and_message_id(
-                    chat_id, reply_id, {"done": True, "error": {"content": "Sub-agent cancelled."}})
-                return {"status": "cancelled"}
-            return {"status": "finished"}
-        finally:
-            if semaphore is not None:
-                semaphore.release()
-
     async def child(self, child_id, user):
         from open_webui.models.chats import Chats
 
         chat = await Chats.get_accessible_chat_by_id(child_id, user)
         return as_dict(chat) if chat else None
+
+    async def has_model_filter(self, request, model, filter_id):
+        from open_webui.utils.filter import get_filter_functions
+
+        attached = ((model.get("info") or {}).get("meta") or {}).get("filterIds") or []
+        return filter_id in attached and any(
+            function.id == filter_id for function in await get_filter_functions(request, model))
+
+    async def prepare_background_tools(self, draft, tools, extra):
+        from open_webui.models.config import Config
+        from open_webui.utils.tool_calling import add_tool_call_metadata
+        from open_webui.utils.tool_permissions import get_tool_permissions_auto_config, set_tool_approval_prompt
+        from open_webui.utils.tool_search import apply_tool_search
+
+        metadata = draft["metadata"]
+        keys = (
+            "chat.tool_call_labels.enable", "chat.tool_permissions.enable",
+            "chat.tool_permissions.auto.enable", "chat.tool_permissions.auto.engine",
+        )
+        settings = await Config.get_many(*keys)
+        auto_review = (metadata.get("params", {}).get("tool_approval_mode") == "auto"
+                       and settings.get(keys[1]) and settings.get(keys[2]) and settings.get(keys[3], "") == "")
+        metadata.pop("deferred_tools", None)
+        deferred = await apply_tool_search(draft, metadata, tools, extra_params=extra)
+        add_tool_call_metadata(
+            tools, labels=settings.get(keys[0], False), approval=bool(auto_review),
+            language=(metadata.get("variables") or {}).get("{{USER_LANGUAGE}}") or "English",
+        )
+        draft["messages"] = set_tool_approval_prompt(
+            draft["messages"], (await get_tool_permissions_auto_config())["prompt"] if auto_review else None)
+        return deferred
+
+    async def bind_background_child(self, chat_id, user, entry):
+        from open_webui.models.chats import Chats
+
+        async with Chats._chat_transaction(chat_id) as (_, row):
+            meta = (row.meta or {}) if row is not None else {}
+            if (row is None or row.user_id != user.id or BINDING in meta
+                    or meta.get("delegation_id") != entry["delegation_id"]):
+                raise ValueError("The background chat cannot be claimed")
+            row.meta = {**meta, BINDING: deepcopy(entry)}
+
+    async def attest_background_calls(self, user, state):
+        from open_webui.models.chats import Chats
+
+        calls = [call for call in state["audit"] if call["generation"] == state["generation"]]
+        if not any(call["name"] == "delegate_task" for call in calls):
+            return
+        async with Chats._chat_transaction(state["chat_id"]) as (_, row):
+            if row is None or row.user_id != user.id:
+                raise ValueError("Background parent chat is unavailable")
+            meta = row.meta or {}
+            records = meta.get("lite_background_calls") or {}
+            message_id = state["message_id"]
+            if message_id not in records:
+                row.meta = {**meta, "lite_background_calls": {**records, message_id: calls}}
+            elif {call["id"] for call in records[message_id]} != {call["id"] for call in calls}:
+                # The provider attempted another group, even if OWUI rejects it before its callable.
+                blocked = meta.get("lite_background_rejected") or {}
+                row.meta = {**meta, "lite_background_rejected": {**blocked, message_id: True}}
+
+    async def background_approval_calls(self, state, user):
+        parent = await self.child(state["chat_id"], user)
+        if not parent or parent["user_id"] != user.id:
+            return []
+        calls = ((parent.get("meta") or {}).get("lite_background_calls") or {}).get(state["message_id"]) or []
+        message = await self.child_message(state["chat_id"], state["message_id"], user)
+        saved = {item.get("call_id"): item for item in (message or {}).get("output") or []
+                 if item.get("type") == "function_call"}
+        approved = [call for call in calls if saved.get(call["id"], {}).get("approved") is True]
+        if len(approved) != 1:
+            return []
+        call = approved[0]
+        item = saved[call["id"]]
+        if item.get("name") != call["name"] or json.loads(item.get("arguments") or "{}") != call["arguments"]:
+            raise ValueError("Approved background assignment differs from the original generation")
+        return [{**call, "generation": state["generation"],
+                 "resolved": saved.get(call["id"], {}).get("status") in {"completed", "failed", "rejected"}}
+                for call in calls]
+
+    async def dispatch_background(self, request, user, state, model_id, metadata, task, context, title, file_ids):
+        from open_webui.tools.builtin import delegate_task
+
+        return await delegate_task(task, title=title, context=context, file_ids=file_ids, model_id=model_id,
+                                   __request__=request, __user__=user.model_dump(), __metadata__=metadata,
+                                   __chat_id__=state["chat_id"], __message_id__=state["message_id"])
+
+    async def snapshot_background_reply(self, chat_id, user, reply_id):
+        from open_webui.models.chats import Chats
+        from open_webui.models.chat_messages import ChatMessages
+        from open_webui.utils.misc import get_output_text
+
+        async with Chats._chat_transaction(chat_id) as (db, row):
+            meta = (row.meta or {}) if row is not None else {}
+            binding = meta.get(BINDING) or {}
+            if (row is None or row.user_id != user.id or binding.get("reply_id") != reply_id
+                    or "outcome" in binding):
+                return
+            messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db)
+            reply = (messages or {}).get(reply_id) or {}
+            if reply.get("role") != "assistant" or reply.get("done") is not True:
+                return
+            text = reply.get("content")
+            if not isinstance(text, str) or not text.strip():
+                text = get_output_text(reply.get("output") or [])
+            incomplete = any(item.get("status") in {"pending", "in_progress", "incomplete", "queued"}
+                             for item in (reply.get("output") or []))
+            if reply.get("error") or incomplete or not text:
+                return
+            row.meta = {**meta, BINDING: {**binding, "outcome": {
+                "text": text, "files": deepcopy(reply.get("files") or []),
+            }}}
+            return row.meta[BINDING]
+
+    async def notify_background_ready(self, request, user, binding, session_id):
+        from open_webui.models.chats import Chats
+        from open_webui.utils.subagents import insert_internal_message
+
+        if not await background_results(self, user, binding):
+            return
+        parent_id = binding["parent_chat_id"]
+        reply_id = binding["parent_message_id"]
+        signal = uuid4().hex
+        async with Chats._chat_transaction(parent_id) as (_, row):
+            if row is None or row.user_id != user.id:
+                return
+            meta = row.meta or {}
+            ready = meta.get(READY) or {}
+            if reply_id in ready or (meta.get("lite_background_rejected") or {}).get(reply_id):
+                return
+            group = {key: binding[key] for key in
+                     ("user_id", "parent_message_id", "parent_chat_id", "router_id", "model_id", "call_ids")}
+            row.meta = {**meta, READY: {**ready, reply_id: {"signal": signal, "binding": group}}}
+        await insert_internal_message(
+            request, user, parent_id, reply_id, "The original assignments have verified results.",
+            {"type": "subagent", "delegation_id": signal, "subagent_chat_id": binding["chat_id"]},
+            {"model_id": binding["router_id"], "session_id": session_id},
+        )
+
+    async def consume_background_ready(self, user, state, message, incoming):
+        from open_webui.models.chats import Chats
+        from open_webui.models.chat_messages import ChatMessages
+        from open_webui.utils.misc import get_message_list
+
+        signals = incoming.get("delegation_ids") or [incoming.get("delegation_id")]
+        chat_id = state["chat_id"]
+        async with Chats._chat_transaction(chat_id) as (db, row):
+            if row is None or row.user_id != user.id:
+                return None
+            meta = row.meta or {}
+            ready = meta.get(READY) or {}
+            for reply_id, record in ready.items():
+                if (record.get("consumed") or record["signal"] not in signals
+                        or (meta.get("lite_background_rejected") or {}).get(reply_id)):
+                    continue
+                binding = record["binding"]
+                if binding["router_id"] != state["router_id"]:
+                    continue
+                messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db)
+                branch = get_message_list(messages, message.get("parentId"))
+                index = next((i for i, item in enumerate(branch) if item["id"] == reply_id), None)
+                if index is None or any(item["role"] == "user" and not (item.get("meta") or {}).get("internal")
+                                        for item in branch[index + 1:]):
+                    continue
+                original = next((item["content"] for item in reversed(branch[:index])
+                                 if item["role"] == "user" and not (item.get("meta") or {}).get("internal")), None)
+                if original is None:
+                    continue
+                row.meta = {**meta, READY: {**ready, reply_id: {**record, "consumed": True}}}
+                return binding, original
+        return None
 
     async def child_message(self, child_id, message_id, user):
         from open_webui.models.chats import Chats
@@ -775,38 +875,6 @@ class OWUIAdapter:
         from open_webui.models.chats import Chats
 
         return await Chats.get_internal_chat_ids_by_parent_id(parent_id, user.id)
-
-    async def correlate_child(self, child_id, user, correlation):
-        from open_webui.models.chats import Chats
-
-        async with Chats._chat_transaction(child_id) as (_, row):
-            if row is None or row.user_id != user.id or (row.meta or {}).get("internal") is not True:
-                raise ValueError("Internal execution chat is unavailable")
-            row.meta = {**(row.meta or {}), "lite_parallel": deepcopy(correlation)}
-
-    async def emit_parallel_source(self, state, user, metadata, source):
-        from open_webui.models.chats import Chats
-        from open_webui.socket.main import get_event_emitter
-
-        chat_id, message_id = state["chat_id"], state["message_id"]
-        async with Chats.edit_message_output(chat_id, message_id) as message:
-            if message is None:
-                return
-            previous = message.get("sources") or []
-            if source not in previous:
-                message["sources"] = [*previous, source]
-        emitter = await get_event_emitter(
-            {**metadata, "chat_id": chat_id, "message_id": message_id, "user_id": user.id},
-            update_db=False,
-        )
-        if emitter:
-            await emitter({"type": "source", "data": source})
-
-    async def stop_child(self, request, child_id, user):
-        from open_webui.main import stop_tasks_by_chat_id_endpoint
-
-        if await self.child(child_id, user):
-            await stop_tasks_by_chat_id_endpoint(request, child_id, user=user)
 
     async def save_routing_trace(self, state, user):
         chat_id, message_id = state["chat_id"], state["message_id"]

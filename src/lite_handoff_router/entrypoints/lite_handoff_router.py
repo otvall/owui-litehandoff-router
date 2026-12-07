@@ -61,9 +61,11 @@ class Pipe:
             state["active_agent"] = target
             state["phase"] = "agent"
             if not was_active and __event_emitter__:
+                name = (draft["metadata"].get("model", {}).get("name")
+                        or state["registry"][target].get("agent_name") or target)
                 await __event_emitter__({"type": "status", "data": {
-                    "action": "handoff", "description": "Передача: " + state["registry"][target].get("agent_name", target),
-                    "done": True,
+                    "action": "handoff", "description": "Передача: " + name, "done": True,
+                    "agent_id": target, "agent_name": name, "call_id": state.get("handoff_call_id"),
                 }})
         try:
             return await completion.complete()

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 from lite_handoff_router.skills import manifest, routing_guidance
-from lite_handoff_router.parallel import parallel_tool
+from lite_handoff_router.parallel import background_tool
 from lite_handoff_router.protocol import delegate_tool
 
 
@@ -24,7 +24,7 @@ class SkillManifestTest(unittest.IsolatedAsyncioTestCase):
         adapter.skill.assert_not_awaited()
         state = {"registry": registry}
         ordinary = delegate_tool(None, None, None, None, state)
-        parallel = parallel_tool(None, None, None, None, state, {})
+        parallel = background_tool(None, None, None, None, state)
         self.assertEqual(ordinary["spec"]["parameters"]["properties"]["agent_id"]["enum"], list(registry))
         self.assertEqual(parallel["spec"]["parameters"]["properties"]["agent_id"]["enum"], list(registry))
         guidance = routing_guidance()

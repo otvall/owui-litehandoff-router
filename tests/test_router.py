@@ -158,6 +158,37 @@ class RouterTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Reserved delegate Tool collision"):
             await prepare_model(adapter, request, {}, User(), {}, state, "llm", {})
 
+    async def test_visualization_name_is_reserved_only_when_native_tool_is_published(self):
+        adapter = Adapter()
+        model = await adapter.model(None, "router", User())
+        options = {"visualizations": True}
+        model["info"]["meta"]["builtinTools"] = options
+        name = "render_visualization"
+        spec = {"name": name, "parameters": {}}
+
+        async def get_model(*args):
+            return model
+
+        async def workspace_tools(*args):
+            return {name: {"tool_id": "base", "spec": spec, "callable": lambda: "custom"}}
+
+        async def builtin_tools(*args):
+            return {name: {"tool_id": "builtin:render_visualization", "type": "builtin",
+                           "spec": spec, "callable": lambda: "native"}}
+
+        adapter.model = get_model
+        adapter.tools = workspace_tools
+        adapter.builtins = builtin_tools
+        request = SimpleNamespace(scope={}, app=SimpleNamespace(state=SimpleNamespace(
+            MODELS={"llm": {"owned_by": "openai"}})))
+        state = {"request_id": "request", "router_id": "router", "source": [],
+                 "registry": {}, "base_tool_ids": ["base"], "base_skill_ids": []}
+        with self.assertRaisesRegex(ValueError, "render_visualization"):
+            await prepare_model(adapter, request, {}, User(), {}, state, "llm", {})
+        options["visualizations"] = False
+        _, tools = await prepare_model(adapter, request, {}, User(), {}, state, "llm", {})
+        self.assertEqual(await tools[name]["callable"](), "custom")
+
     async def test_personal_manifest_enum_and_empty_registry_do_not_mutate_shared_schema(self):
         adapter = Adapter()
         shared = await adapter.tools(None, [], User(), {})

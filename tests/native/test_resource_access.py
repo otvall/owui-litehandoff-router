@@ -395,6 +395,8 @@ class Tools:
                 for operation,ids in cases:
                     for schema in schemas:
                         schema['specs'][0]['name']=operation
+                        schema['openapi'] = {'paths': {'/lookup': {'post': {
+                            'operationId': operation, 'summary': 'Search ' + schema['id']}}}}
                     baseline=json.dumps(schemas,sort_keys=True)
                     with self.subTest(operation=operation,ids=ids):
                         form=self.forms[self.model_ids[1]].model_copy(deep=True)
@@ -413,8 +415,11 @@ class Tools:
                             self.assertEqual(params,{'value':'value'})
                             if tool['tool_id']==identifier:
                                 self.assertEqual(result,'local:value:'+self.one.id)
+                                self.assertNotIn('tool_labels', tool)
                             else:
                                 server=tool['tool_id'].split(':')[-1].split('|')[0]
+                                self.assertEqual(tool['tool_labels'], {'name': 'Search ' + server})
+                                self.assertNotIn('tool_labels', tool['spec'])
                                 self.assertEqual(result,'http://'+server+'.test:value')
                                 self.assertEqual(seen[-1]['name'],operation)
                                 self.assertEqual(seen[-1]['headers']['Authorization'],'Bearer actor-'+self.one.id)
@@ -433,6 +438,8 @@ class Tools:
                      'principal_type':'user','principal_id':self.agent_owner.id,'permission':'read'}]}}
         calls,connects=[],[]
         class Client:
+            tool_definitions = {'lookup': {'title': 'General title', 'annotations': {'title': 'Search records'}},
+                                'other': {'title': 'Other operation'}}
             def __init__(self,**kwargs): pass
             async def connect(self,**kwargs): connects.append(True)
             async def list_tool_specs(self):
@@ -446,6 +453,8 @@ class Tools:
             with patch.object(native,'MCPClient',Client):
                 first,_=await load_capabilities(self.adapter,self.request,['server:mcp:'+server],self.agent_owner,extra)
                 self.assertEqual(set(first),{server+'_lookup'})
+                self.assertEqual(first[server+'_lookup']['tool_labels'], {'name': 'Search records'})
+                self.assertNotIn('tool_labels', first[server+'_lookup']['spec'])
                 current['config']['function_name_filter_list']='other'
                 await Config.upsert({'tool_server.connections':[current]})
                 # Check invoke-time revocation independently from re-preparation.
@@ -454,6 +463,7 @@ class Tools:
                 self.assertEqual(calls,[])
                 second,_=await load_capabilities(self.adapter,self.request,['server:mcp:'+server],self.agent_owner,extra)
                 self.assertEqual(set(second),{server+'_other'})
+                self.assertEqual(second[server+'_other']['tool_labels'], {'name': 'Other operation'})
                 self.assertEqual(await second[server+'_other']['callable'](),'other')
                 self.assertEqual(connects,[True])
         finally:

@@ -1,6 +1,5 @@
 """Exported Functions, native child dispatch and streaming loop; scripted LLM only."""
 
-import asyncio
 import copy
 import importlib.util
 import json
@@ -16,6 +15,55 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class NativeParallelContextTest(unittest.IsolatedAsyncioTestCase):
+    async def test_native_visualization_follows_router_agent_and_worker_card(self):
+        from open_webui.env import VERSION
+        from lite_handoff_router.model_execution import prepare_model
+        from lite_handoff_router.owui_adapter import OWUIAdapter
+        from lite_handoff_router.runtime import require, metadata_draft
+
+        if VERSION != "0.13.5":
+            return
+        adapter = OWUIAdapter()
+        original_model = adapter.model
+        enabled = {self.router: False, self.agent: True}
+        builtin_capability = True
+        calls = []
+        original_builtins = adapter.builtins
+
+        async def model(request, identifier, user):
+            value = await original_model(request, identifier, user)
+            value["info"]["meta"].update(builtinTools={"visualizations": enabled[identifier]},
+                                         capabilities={"builtin_tools": builtin_capability})
+            return value
+
+        async def builtins(request, model, extra):
+            calls.append((model["id"], extra["__user__"]["id"], extra["__chat_id__"], extra["__message_id__"]))
+            return await original_builtins(request, model, extra)
+
+        adapter.model = model
+        adapter.builtins = builtins
+        body, metadata = await self.parent("Draw a chart")
+        state = require(self.request, metadata, self.user.id)
+        for target, worker, expected in ((None, False, False), (self.agent, False, True),
+                                         (self.agent, True, True), (None, False, True),
+                                         (self.agent, False, False)):
+            if target is None and expected:
+                enabled[self.router] = True
+            if target is not None and not expected:
+                builtin_capability = False
+            state["worker"] = worker
+            draft, tools = await prepare_model(adapter, self.request, body, self.user, metadata_draft(metadata),
+                                                state, self.router_llm, {}, target=target)
+            self.assertEqual("render_visualization" in tools, expected)
+            self.assertNotIn("get_current_timestamp", tools)
+            if expected:
+                native = tools["render_visualization"]
+                self.assertEqual((native["tool_id"], native["type"]), ("builtin:render_visualization", "builtin"))
+                self.assertEqual(calls[-1], (target or self.router, self.user.id, metadata["chat_id"],
+                                             metadata["message_id"]))
+                self.assertEqual(await native["callable"](title="Sample", html="<svg></svg>"),
+                                 {"status": "accepted"})
+
     async def asyncSetUp(self):
         from fastapi import FastAPI
         from starlette.requests import Request
@@ -96,18 +144,6 @@ class Tools:
         self.app.state.MODELS[self.router]["pipe"] = {"type": "pipe"}
         self.app.state.MODELS[pipe_id] = {"id": pipe_id, "pipe": {"type": "pipe"}}
         self.seen, self.children, self.events = [], [], []
-        self.app.state.CHAT_COMPLETION_HANDLER = self.handle_child
-
-    async def handle_child(self, request, form_data, user):
-        """Bridge native delegate to the same exported Preparation/Pipe and native response loop."""
-        metadata = {"user_id": user.id, "chat_id": form_data["chat_id"], "message_id": form_data["id"],
-                    "session_id": form_data["session_id"], "params": form_data["params"],
-                    "files": form_data["files"], "internal": True}
-        request.state.metadata = metadata
-        form_data["metadata"] = metadata
-        await self.preparation.inlet(form_data, request, user.model_dump(), metadata)
-        self.children.append(request)
-        await self.run_loop(request, form_data, user, metadata)
 
     async def run_loop(self, request, body, user, metadata):
         from open_webui.utils import chat, middleware
@@ -146,7 +182,7 @@ class Tools:
         return body, metadata
 
     async def provider(self, request, form_data, user):
-        from fastapi.responses import StreamingResponse, JSONResponse
+        from fastapi.responses import StreamingResponse
 
         payload = copy.deepcopy({k: v for k, v in form_data.items() if k != "metadata"})
         self.seen.append({**payload, "chat_id": form_data["metadata"]["chat_id"]})
@@ -157,14 +193,8 @@ class Tools:
             plan = getattr(self, "routing_plan", None)
             if plan:
                 name, args = plan(payload)
-            elif not results:
-                name, args = "delegate_task", self.assignments[0]
-            elif getattr(self, "final_handoff", False):
-                name, args = "lite_delegate", {"agent_id": self.agent}
         elif payload["model"] in (self.agent, getattr(self, "other_agent", None)):
             question = next(m["content"] for m in messages if m["role"] == "user")
-            if "OVERFLOW_ASSIGNMENT" in question:
-                return JSONResponse({"error": {"message": "Worker context length exceeded"}}, status_code=400)
             if not results:
                 working_skill = self.skill if payload["model"] == self.agent else self.other_skill
                 name, args = "view_skill", {"id": working_skill}
@@ -178,11 +208,6 @@ class Tools:
         if name:
             message["tool_calls"] = [{"index": 0, "id": "call_" + uuid4().hex, "type": "function",
                                       "function": {"name": name, "arguments": json.dumps(args)}}]
-            if name == "delegate_task":
-                message["tool_calls"] = [{"index": i, "id": "call_" + uuid4().hex, "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(item)}}
-                    for i, item in enumerate(self.assignments)]
-
         async def stream():
             for delta, finish in ((message, None), ({}, "tool_calls" if name else "stop")):
                 yield "data: " + json.dumps({"id": "worker-test", "model": payload["model"],
@@ -190,7 +215,7 @@ class Tools:
             yield "data: [DONE]\n\n"
         return StreamingResponse(stream(), media_type="text/event-stream")
 
-    async def test_shared_profile_runs_native_handoff_and_parallel_with_personal_catalog_and_rollback(self):
+    async def test_shared_profile_runs_native_handoff_with_personal_catalog_and_rollback(self):
         from open_webui.models.access_grants import AccessGrants
         from open_webui.models.auths import Auths
         from open_webui.models.models import Models, ModelForm
@@ -226,7 +251,6 @@ class Tools:
         )]
         folder = await Skills.insert_new_skill(owner.id, SkillForm(id=shared, name=shared, files=files))
         self.preparation.valves.routing_skill_id = shared
-        self.assignments = [{"agent_id": self.agent, "task": "Profile folder checks"}]
 
         def assert_catalog(payload, target, profile, other_profile):
             catalog = catalog_result(payload["messages"])
@@ -244,8 +268,6 @@ class Tools:
             if not results:
                 return "read_routing_profile", {"agent_id": self.agent, "path": private_path}
             self.assertIn("FIRST_PROFILE_BODY", str(results))
-            if flow == "parallel" and len(results) == 1:
-                return "delegate_task", self.assignments[0]
             return "lite_delegate", {"agent_id": self.agent}
 
         async def run(actor, question):
@@ -261,49 +283,18 @@ class Tools:
         self.routing_plan = run_second
         second = await run(bob, "Show my specialist")
         self.assertEqual(set(second["registry"]), {other})
-        for flow in ("handoff", "parallel"):
-            self.routing_plan = run_first
-            start = len(self.seen)
-            current = await run(alice, "Run folder " + flow)
-            self.assertEqual(current["active_agent"], self.agent)
-            if flow == "parallel":
-                self.assertEqual(current["parallel"]["status"], "completed")
-                self.assertEqual(len(self.children), 1)
-            self.assertTrue(any(p["model"] == self.agent for p in self.seen[start:]))
-            for payload in (p for p in self.seen[start:] if p["model"] == self.agent):
-                self.assertNotIn("FIRST_PROFILE_BODY", str(payload["messages"]))
-                self.assertNotIn(path, str(payload["messages"]))
-
-        await AccessGrants.grant_access("model", other, "user", alice.id, "read")
-        self.assignments = [{"agent_id": identifier, "task": "Check " + identifier}
-                            for identifier in (self.agent, other)]
-
-        def run_two(payload):
-            catalog = catalog_result(payload["messages"])
-            for assignment in self.assignments:
-                self.assertIn(f'<agent_id>{assignment["agent_id"]}</agent_id>', catalog)
-            results = work_results(payload["messages"])
-            if len(results) < 2:
-                return "read_routing_profile", {"agent_id": self.assignments[len(results)]["agent_id"]}
-            if len(results) == 2:
-                return "delegate_task", self.assignments[0]
-            return None, {}
-
-        self.routing_plan = run_two
+        self.routing_plan = run_first
         start = len(self.seen)
-        both = await run(alice, "Run both working agents")
-        self.assertEqual(both["parallel"]["status"], "completed", both["parallel"]["results"])
-        self.assertEqual({result["agent_id"] for result in both["parallel"]["results"]}, {self.agent, other})
-        for target, own_skill, foreign_skill in (
-            (self.agent, self.skill, self.other_skill), (other, self.other_skill, self.skill),
-        ):
-            payloads = [payload for payload in self.seen[start:] if payload["model"] == target]
-            self.assertTrue(payloads)
-            for payload in payloads:
-                catalog = catalog_result(payload["messages"])
-                self.assertIn(own_skill, catalog)
-                self.assertNotIn(foreign_skill, catalog)
-                self.assertNotIn("routing_skills", catalog)
+        current = await run(alice, "Run folder handoff")
+        self.assertEqual(current["active_agent"], self.agent)
+        payloads = [payload for payload in self.seen[start:] if payload["model"] == self.agent]
+        self.assertTrue(payloads)
+        for payload in payloads:
+            self.assertNotIn("FIRST_PROFILE_BODY", str(payload["messages"]))
+            self.assertNotIn(path, str(payload["messages"]))
+            catalog = catalog_result(payload["messages"])
+            self.assertIn(self.skill, catalog)
+            self.assertNotIn(self.other_skill, catalog)
 
         await Skills.update_skill_by_id(shared, {
             "operations": [{"op": "put", "path": "agents.json", "content": "{"}],
@@ -333,258 +324,3 @@ class Tools:
         self.routing_plan = legacy
         rollback = await run(alice, "Profile after rollback")
         self.assertEqual(rollback["active_agent"], self.agent)
-
-    async def test_same_agent_exports_keep_assignment_across_native_child_and_tool_loop(self):
-        from open_webui.utils import chat
-        from open_webui.utils.tools import get_updated_tool_function
-        from open_webui.models.chats import Chats
-
-        self.preparation.valves.tool_result_history_limit = 0
-        task = "Покажи прогноз ФТП FTP-42 за 2026-11-01–2026-11-30. Верни краткую таблицу."
-        self.assignments = [{"agent_id": self.agent, "task": task, "file_ids": [self.file_id]},
-                            {"agent_id": self.agent, "task": task}]
-        body, metadata = await self.parent("PARENT_REQUEST: сделай 2 параллельных вызова в этот агент")
-        original = copy.deepcopy(body["messages"])
-        with patch.object(chat, "generate_openai_chat_completion", self.provider):
-            await self.run_loop(self.request, body, self.user, metadata)
-        state = self.request.scope["lite_handoff_router"]
-        self.assertEqual(state["parallel"]["status"], "completed", state["parallel"])
-        self.assertEqual(len(self.children), 2)
-        self.assertEqual(state["original_source"], original)
-        results = state["parallel"]["results"]
-        self.assertEqual(len({r["chat_url"] for r in results}), 2)
-        for result in results:
-            self.assertEqual(result["result"].count("ONE_FORECAST:"), 1)
-        self.assertEqual(len(self.app.state.worker_contexts), 2)
-        for child in self.children:
-            worker = child.scope["lite_handoff_router"]
-            self.assertEqual(worker["chat_skill_ids"], [])
-            seen = [p for p in self.seen if p["chat_id"] == worker["chat_id"]]
-            self.assertEqual(len(seen), 3)
-            for payload in seen:
-                self.assertNotIn("PARENT_", str(payload))
-                systems = [m["content"] for m in payload["messages"] if m["role"] == "system"]
-                self.assertEqual(len(systems), 1)
-                self.assertTrue(systems[0].startswith("AGENT_OWN_SYSTEM\n\n"))
-                self.assertNotIn("list_available_skills", systems[0])
-                self.assertEqual(systems[0].count("Router already manages the group"), 1)
-                self.assertNotIn("Conversation history may include replies from other agents.", systems[0])
-                self.assertNotIn(task, systems[0])
-                self.assertEqual([m["content"] for m in payload["messages"] if m["role"] == "user"],
-                                 [worker["original_source"][0]["content"]])
-                self.assertIn(task, str(payload["messages"]))
-                names = {t["function"]["name"] for t in payload["tools"]}
-                self.assertFalse(names & {"lite_delegate", "lite_parallel", "delegate_task"})
-            self.assertIn("WORKER_SKILL_INSTRUCTIONS", str(seen[1]["messages"]))
-            self.assertIn("WORKER_LOOKUP_RESULT", str(seen[2]["messages"]))
-            self.assertNotIn("hidden by history limit", str(seen[2]["messages"]))
-            self.assertIn("WORKER_LOOKUP_RESULT", str(worker["source"]))
-            tool = child.scope["lite_handoff_metadata"]["tools"]["worker_lookup"]
-            refreshed = await get_updated_tool_function(tool["callable"], {
-                "__messages__": [{"role": "user", "content": "PARENT_REFRESH"}],
-                "__files__": [{"id": "refreshed-file"}],
-            })
-            await refreshed()
-            effective = self.app.state.worker_contexts[-1]
-            self.assertNotIn("PARENT_", str(effective["messages"]))
-            self.assertIn(task, str(effective["messages"]))
-            self.assertEqual(effective["messages"], seen[-1]["messages"])
-            self.assertEqual(effective["files"], [{"id": "refreshed-file"}])
-            saved = await Chats.get_chat_by_id(worker["chat_id"])
-            self.assertTrue(saved.meta["internal"])
-        self.assertCountEqual([[f["id"] for f in item["files"]] for item in self.app.state.worker_contexts[:2]],
-                              [[self.file_id], []])
-
-    async def test_worker_overflow_is_explicit_and_does_not_repeat_the_task(self):
-        from open_webui.utils import chat
-
-        self.assignments = [{"agent_id": self.agent, "task": "OVERFLOW_ASSIGNMENT"},
-                            {"agent_id": self.agent, "task": "Покажи прогноз ФТП FTP-42"}]
-        body, metadata = await self.parent("PARENT_REQUEST: two forecasts")
-        with patch.object(chat, "generate_openai_chat_completion", self.provider):
-            await self.run_loop(self.request, body, self.user, metadata)
-        results = self.request.scope["lite_handoff_router"]["parallel"]["results"]
-        self.assertEqual(results[0]["status"], "failed", results)
-        self.assertIn("context length", str(results[0]).lower())
-        self.assertEqual(results[1]["status"], "completed", results)
-        overflow = [p for p in self.seen if p["model"] == self.agent and "OVERFLOW_ASSIGNMENT" in str(p)]
-        self.assertEqual(len(overflow), 1)
-
-    async def test_worker_budget_is_checked_before_dispatching_to_the_model(self):
-        from open_webui.utils import chat
-
-        # Leave room for Router's catalog and Tool schemas; the long worker assignment still exceeds its budget.
-        self.preparation.valves.context_window_tokens = 5000
-        self.assignments = [{"agent_id": self.agent, "task": "oversized " * 1000},
-                            {"agent_id": self.agent, "task": "Keep a short assignment"}]
-        body, metadata = await self.parent("PARENT_REQUEST: two assignments")
-        with patch.object(chat, "generate_openai_chat_completion", self.provider):
-            await self.run_loop(self.request, body, self.user, metadata)
-        results = self.request.scope["lite_handoff_router"]["parallel"]["results"]
-        self.assertEqual([result["status"] for result in results], ["failed", "completed"], results)
-        dispatched = [p for p in self.seen if p["model"] == self.agent]
-        self.assertNotIn("oversized oversized", str(dispatched))
-        self.assertIn("Keep a short assignment", str(dispatched))
-
-    async def test_final_handoff_keeps_parent_dialogue_and_complete_results(self):
-        from open_webui.utils import chat
-
-        self.preparation.valves.tool_result_history_limit = 0
-        self.preparation.valves.context_window_tokens = 13024
-        self.final_handoff = True
-        self.assignments = [{"agent_id": self.agent, "task": "FIRST_FORECAST: FTP-42"},
-                            {"agent_id": self.agent, "task": "SECOND_FORECAST: FTP-99"}]
-        body, metadata = await self.parent("PARENT_REQUEST: forecasts followed by final handoff")
-        with patch.object(chat, "generate_openai_chat_completion", self.provider):
-            await self.run_loop(self.request, body, self.user, metadata)
-        state = self.request.scope["lite_handoff_router"]
-        self.assertEqual(state["active_agent"], self.agent)
-        from open_webui.models.chats import Chats
-
-        saved = await Chats.get_chat_by_id(metadata["chat_id"])
-        self.assertEqual(saved.chat["history"]["currentId"], metadata["message_id"])
-        self.assertFalse(any(
-            (item.get("meta") or {}).get("type") == "subagent"
-            for item in saved.chat["history"]["messages"].values()
-        ))
-        self.assertEqual(state["parallel"]["status"], "completed")
-        self.assertEqual(len(state["pending"]), 1)
-        from lite_handoff_router.parallel import PARALLEL_TICKET
-
-        child = self.children[0]
-        self.assertNotIn(PARALLEL_TICKET, child.state.chat_context)
-        child.state.chat_context[PARALLEL_TICKET] = uuid4().hex
-        with self.assertRaisesRegex(ValueError, "Unknown or expired parallel execution ticket"):
-            await self.preparation.inlet({"model": self.router}, child, self.user.model_dump(),
-                                         child.state.metadata)
-        self.assertEqual(state["pending"][0]["agent_id"], self.agent)
-        final = [p for p in self.seen if p["chat_id"] == metadata["chat_id"] and p["model"] == self.agent]
-        self.assertEqual(len(final), 3)
-        for payload in final:
-            self.assertIn("PARENT_REQUEST", str(payload["messages"]))
-            self.assertIn("PARENT_EARLIER", str(payload["messages"]))
-            self.assertIn("PARENT_VISIBLE_ANSWER", str(payload["messages"]))
-            self.assertNotIn("Router already manages the group", str(payload["messages"]))
-            packet = next(m["content"] for m in payload["messages"]
-                          if str(m.get("content", "")).startswith("Confirmed parallel task results."))
-            for result in state["parallel"]["results"]:
-                self.assertIn(result["result"], packet)
-
-    async def test_native_delegate_dispatch_owns_parallelism_and_call_ids(self):
-        from fastapi.responses import StreamingResponse
-        from open_webui.models.chats import Chats
-        from open_webui.utils import chat
-
-        body, metadata = await self.parent("Native dispatch probe")
-        entered = []
-        barrier = asyncio.Event()
-
-        async def delegate_task(agent_id: str, task: str):
-            entered.append((agent_id, task))
-            if len(entered) == 2:
-                barrier.set()
-            await asyncio.wait_for(barrier.wait(), 3)
-            return "PROBE_RESULT"
-
-        metadata["tools"] = {"delegate_task": {
-            "spec": {"name": "delegate_task", "parameters": {"type": "object", "properties": {
-                "agent_id": {"type": "string"}, "task": {"type": "string"}},
-                "required": ["agent_id", "task"]}}, "callable": delegate_task}}
-        count = 0
-
-        async def provider(request, form_data, user, **kwargs):
-            nonlocal count
-            count += 1
-            message = {"role": "assistant", "content": "PROBE_FINAL"}
-            if count == 1:
-                message = {"role": "assistant", "content": None, "tool_calls": [
-                    {"index": i, "id": "probe-" + str(i), "type": "function", "function": {
-                        "name": "delegate_task", "arguments": json.dumps({"agent_id": "same", "task": "same"})}}
-                    for i in range(2)]}
-
-            async def stream():
-                yield "data: " + json.dumps({"choices": [{"index": 0, "delta": message,
-                    "finish_reason": None}]}) + "\n\n"
-                yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {},
-                    "finish_reason": "tool_calls" if count == 1 else "stop"}]}) + "\n\n"
-                yield "data: [DONE]\n\n"
-            return StreamingResponse(stream(), media_type="text/event-stream")
-
-        with patch.object(chat, "generate_chat_completion", provider):
-            await self.run_loop(self.request, body, self.user, metadata)
-        self.assertEqual(entered, [("same", "same")] * 2)
-        saved = await Chats.get_chat_by_id(metadata["chat_id"])
-        message = saved.chat["history"]["messages"][metadata["message_id"]]
-        outputs = [item for item in message["output"] if item["type"] == "function_call_output"]
-        self.assertEqual([item["call_id"] for item in outputs], ["probe-0", "probe-1"])
-        self.assertFalse(any(
-            (item.get("meta") or {}).get("type") == "subagent"
-            for item in saved.chat["history"]["messages"].values()
-        ))
-        self.assertTrue(all("PROBE_RESULT" in str(item["output"]) for item in outputs), outputs)
-
-    async def test_four_native_calls_return_four_worker_results(self):
-        from open_webui.models.chats import Chats
-        from open_webui.utils import chat
-        self.assignments = [{"agent_id": self.agent, "task": "FOUR_FORECAST_" + str(i)} for i in range(4)]
-        body, metadata = await self.parent("PARENT_REQUEST: four forecasts")
-        with patch.object(chat, "generate_openai_chat_completion", self.provider):
-            await self.run_loop(self.request, body, self.user, metadata)
-        group = self.request.scope["lite_handoff_router"]["parallel"]
-        self.assertEqual(group["status"], "completed")
-        self.assertEqual(len(self.children), 4)
-        saved = await Chats.get_chat_by_id(metadata["chat_id"])
-        output = saved.chat["history"]["messages"][metadata["message_id"]]["output"]
-        calls = [o for o in output if o.get("name") == "delegate_task"]
-        self.assertEqual(len(calls), 4)
-        for i, call in enumerate(calls):
-            result = next(o for o in output if o["type"] == "function_call_output" and o["call_id"] == call["call_id"])
-            content = json.loads(''.join(p.get("text", "") for p in result["output"]))
-            self.assertEqual(content["task"], self.assignments[i]["task"])
-            self.assertEqual(content["status"], "completed")
-            self.assertNotIn("results", content)
-
-    async def test_second_group_rejection_blocks_native_handoff(self):
-        from fastapi.responses import StreamingResponse
-        from open_webui.models.chats import Chats
-        from open_webui.utils import chat
-        self.preparation.valves.tool_result_history_limit = 0
-        self.assignments = [{"agent_id": self.agent, "task": "FIRST_FORECAST"}]
-        body, metadata = await self.parent("PARENT_REQUEST: two independent forecasts")
-        parent_count = 0
-
-        async def provider(request, form_data, user):
-            nonlocal parent_count
-            if form_data["model"] != self.router_llm:
-                return await self.provider(request, form_data, user)
-            parent_count += 1
-            if parent_count == 1:
-                return await self.provider(request, form_data, user)
-            name = "delegate_task" if parent_count == 2 else "lite_delegate" if parent_count == 3 else None
-            args = self.assignments[0] if parent_count == 2 else {"agent_id": self.agent}
-            message = {"role": "assistant", "content": "Only one forecast completed; additional group and handoff rejected."}
-            if name:
-                message = {"role": "assistant", "content": None, "tool_calls": [{
-                    "index": 0, "id": "rejected-" + str(parent_count), "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(args)}}]}
-            async def stream():
-                for delta, finish in ((message, None), ({}, "tool_calls" if name else "stop")):
-                    yield "data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}) + "\n\n"
-                yield "data: [DONE]\n\n"
-            return StreamingResponse(stream(), media_type="text/event-stream")
-
-        with patch.object(chat, "generate_openai_chat_completion", provider):
-            await self.run_loop(self.request, body, self.user, metadata)
-        state = self.request.scope["lite_handoff_router"]
-        self.assertEqual(len(self.children), 1)
-        self.assertEqual(len(state["parallel"]["results"]), 1)
-        self.assertEqual(state["parallel"]["results"][0]["status"], "completed")
-        self.assertTrue(state["parallel"]["rejected_followup"])
-        self.assertIsNone(state["active_agent"])
-        self.assertEqual(state["pending"], [])
-        saved = await Chats.get_chat_by_id(metadata["chat_id"])
-        message = saved.chat["history"]["messages"][metadata["message_id"]]
-        self.assertIn("Only one forecast completed", message["content"])
-        outputs = [o for o in message["output"] if o["type"] == "function_call_output"]
-        rejected = next(o for o in outputs if o["call_id"] == "rejected-3")
-        self.assertIn("additional parallel group was rejected", str(rejected))

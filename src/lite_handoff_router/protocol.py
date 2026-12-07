@@ -155,7 +155,8 @@ def confirmed_target(state, messages):
         arguments = object_value(call["function"].get("arguments"))
         result = object_value(current[result_index].get("content"))
         if arguments.get("agent_id") == expected["agent_id"] and result == expected:
-            matches.append(expected["agent_id"])
+            matches.append(call["id"])
     if len(matches) != 1:
         raise ValueError("Incomplete or contradictory delegate Tool exchange")
-    return matches[0]
+    state["handoff_call_id"] = matches[0]
+    return expected["agent_id"]

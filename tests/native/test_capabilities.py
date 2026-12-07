@@ -21,13 +21,22 @@ class NativeCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         actor = await Users.insert_new_user("actor-" + suffix, "Actor", "actor-" + suffix + "@example.test", role="user")
         request = Request({"type": "http", "app": FastAPI(), "headers": []})
         tool_id = "identity_" + suffix
-        content = '''from pydantic import BaseModel
+        content = '''"""
+display_name: Общая подпись
+display_running: Идёт проверка
+display_operations: {"who": {"display_name": "<b>Проверка</b>", "display_running": 5}, "lookup2": {"display_completed": "Готово"}}
+"""
+from pydantic import BaseModel
 import json
 class Tools:
     class UserValves(BaseModel):
         region: str = "default"
     async def who(self, __user__: dict) -> str:
         return json.dumps({"id": __user__["id"], "region": __user__["valves"].region})
+    async def lookup2(self, query: str) -> str:
+        return query
+    async def plain(self) -> str:
+        return "plain"
 '''
         module, _, source = await load_tool_module_by_id(tool_id, content)
         await Tools.insert_new_tool(owner.id, ToolForm(id=tool_id, name="Identity", content=content, meta={}), get_tool_specs(module), module=module)
@@ -38,6 +47,12 @@ class Tools:
         adapter = OWUIAdapter()
         tools, _ = await load_capabilities(adapter, request, [tool_id], actor, {"__user__": actor.model_dump()})
         self.assertEqual(json.loads(await tools["who"]["callable"]()), {"id": actor.id, "region": "actor-region"})
+        self.assertEqual(tools["who"]["tool_labels"], {"name": "<b>Проверка</b>", "running": "Идёт проверка"})
+        self.assertEqual(tools["lookup2"]["tool_labels"],
+                         {"name": "Общая подпись", "running": "Идёт проверка", "completed": "Готово"})
+        self.assertEqual(tools["plain"]["tool_labels"], {"name": "Общая подпись", "running": "Идёт проверка"})
+        self.assertNotIn("tool_labels", tools["lookup2"]["spec"])
+        self.assertEqual(await tools["lookup2"]["callable"](query="original"), "original")
         await AccessGrants.revoke_access("tool", tool_id, "user", actor.id, "read")
         with self.assertRaisesRegex(ValueError, "unavailable"):
             await load_capabilities(adapter, request, [tool_id], actor, {"__user__": actor.model_dump()})

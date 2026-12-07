@@ -36,7 +36,7 @@ class NativeParallelTest(unittest.IsolatedAsyncioTestCase):
                 if isinstance(node,ast.ImportFrom):
                     self.assertFalse((node.module or '').startswith('open_webui'),str(path))
 
-    async def test_saved_chat_and_approval_policy_are_checked_natively(self):
+    async def test_saved_chat_and_subagent_capability_are_checked_natively(self):
         from open_webui.models.chats import Chats, ChatForm
         from open_webui.models.users import Users
         from open_webui.models.config import Config
@@ -53,7 +53,7 @@ class NativeParallelTest(unittest.IsolatedAsyncioTestCase):
             metadata={'chat_id':cid,'message_id':mid,'params':{'tool_approval_mode':'full'}}
             self.assertIsNone(await adapter.parallel_reason(None,metadata,user))
             self.assertIn('saved chat',await adapter.parallel_reason(None,{'chat_id':'local:temp'},user))
-            self.assertIn('approval',await adapter.parallel_reason(None,{**metadata,'params':{'tool_approval_mode':'ask'}},user))
+            self.assertIsNone(await adapter.parallel_reason(None,{**metadata,'params':{'tool_approval_mode':'ask'}},user))
             await Config.upsert({'subagents.enable':False})
             self.assertIn('subagents.enable',await adapter.parallel_reason(None,metadata,user))
         finally:
@@ -157,53 +157,39 @@ class NativeParallelTest(unittest.IsolatedAsyncioTestCase):
         finally:
             released.set()
 
-    async def test_0135_threads_stop_only_the_selected_router_child(self):
-        import asyncio
-        from fastapi import FastAPI, Request
-        from open_webui.env import VERSION
-        from open_webui.models.auths import Auths
+    async def test_saved_legacy_source_links_to_the_readable_child_without_generating(self):
         from open_webui.models.chats import ChatForm, Chats
-        if VERSION != "0.13.5":
-            return
+        from open_webui.models.users import Users
+        from open_webui.tasks import list_task_ids_by_item_id
 
-        from open_webui.routers.chats import get_chat_children
-
-        app = FastAPI()
-        app.state.redis = None
-        request = Request({"type": "http", "app": app, "headers": []})
-        parent, reply = str(uuid4()), str(uuid4())
-        user = await Auths.insert_new_auth(parent + "@example.test", "unused", "Threads", role="admin")
-        await Chats.insert_new_chat(parent, user.id, ChatForm(chat={"models": ["probe"],
-            "history": {"currentId": reply, "messages": {reply: {"id": reply, "model": "probe",
-                "role": "assistant", "done": False, "content": ""}}}}))
-        started = asyncio.Queue()
-        finish = asyncio.Event()
-
-        async def handler(child_request, body, user):
-            self.assertTrue(child_request.state.internal)
-            started.put_nowait(body)
-            await finish.wait()
-            await Chats.upsert_message_to_chat_by_id_and_message_id(
-                body["chat_id"], body["id"], {"content": "Saved result", "done": True})
-
-        app.state.CHAT_COMPLETION_HANDLER = handler
-        metadata = {"chat_id": parent, "message_id": reply, "model_id": "probe",
-                    "chat_context": {"params": {}}, "files": []}
+        user_id, parent, child, reply, child_reply = (str(uuid4()) for _ in range(5))
+        user = await Users.insert_new_user(user_id, "History reader", user_id + "@example.test", role="user")
+        url = "/c/" + child
+        source = {
+            "source": {"name": "1. analyst", "url": url},
+            "document": ["[Открыть выполнение](" + url + ")"],
+            "metadata": [{"source": url, "name": "1. analyst"}],
+        }
+        await Chats.insert_new_chat(parent, user.id, ChatForm(chat={
+            "history": {"currentId": reply, "messages": {reply: {
+                "id": reply, "role": "assistant", "content": "Saved parent response", "done": True,
+                "sources": [source],
+            }}},
+        }))
+        await Chats.insert_new_chat(child, user.id, ChatForm(chat={
+            "history": {"currentId": child_reply, "messages": {child_reply: {
+                "id": child_reply, "role": "assistant", "content": "Saved child response", "done": True,
+            }}},
+        }), internal_meta={
+            "internal": True, "type": "subagent", "mode": "foreground",
+            "parent_chat_id": parent, "parent_message_id": reply,
+            "lite_parallel": {"parent_message_id": reply, "message_id": child_reply},
+        })
         adapter = OWUIAdapter()
-        workers = [asyncio.create_task(adapter.native_delegate(request, user, metadata, name, []))
-                   for name in ("First", "Second")]
-        try:
-            running = {body["messages"][0]["content"]: body["chat_id"]
-                       for body in [await asyncio.wait_for(started.get(), 8) for _ in workers]}
-            children = await get_chat_children(request, parent, user)
-            self.assertEqual({row.id: row.status for row in children}, dict.fromkeys(running.values(), "running"))
-            await adapter.stop_child(request, running["Second"], user)
-            self.assertEqual(await asyncio.wait_for(workers[1], 8), {"status": "cancelled"})
-            self.assertFalse(workers[0].done())
-            finish.set()
-            self.assertEqual(await asyncio.wait_for(workers[0], 8), {"status": "finished"})
-            saved = await Chats.get_chat_by_id(parent)
-            self.assertEqual(list(saved.chat["history"]["messages"]), [reply])
-        finally:
-            finish.set()
-            await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), 8)
+        parent_message = await adapter.child_message(parent, reply, user)
+        self.assertEqual(parent_message["sources"], [source])
+        linked_id = parent_message["sources"][0]["source"]["url"].removeprefix("/c/")
+        self.assertIn(linked_id, await adapter.children(parent, user))
+        self.assertEqual((await adapter.child_message(linked_id, child_reply, user))["content"], "Saved child response")
+        for chat_id in (parent, linked_id):
+            self.assertFalse(await list_task_ids_by_item_id(None, chat_id))

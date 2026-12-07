@@ -1,12 +1,10 @@
 """Request-owned group policy and routing control guards."""
 
 
-def group_state(maximum=4, timeout=300):
+def group_state(maximum=4):
     if type(maximum) is not int or maximum < 0:
         raise ValueError("max_parallel_tasks must be 0 or an integer >= 1")
-    if type(timeout) is not int or timeout <= 0:
-        raise ValueError("parallel_timeout_seconds must be a positive integer")
-    return {"status": "idle", "max_tasks": maximum, "timeout_seconds": timeout,
+    return {"status": "idle", "max_tasks": maximum,
             "results": [], "unavailable_reason": None}
 
 
@@ -61,7 +59,8 @@ def group_calls(state):
         raise ValueError("Ambiguous parallel Tool call IDs")
     for index, call in enumerate(calls, 1):
         arguments = call.get("arguments")
+        allowed = {"agent_id", "task", "file_ids", "title", "context"}
         if (not isinstance(arguments, dict) or not {"agent_id", "task"} <= set(arguments)
-                or set(arguments) - {"agent_id", "task", "file_ids"}):
-            raise ValueError("Invalid parallel assignment " + str(index) + ": only agent_id, task and file_ids are accepted")
+                or set(arguments) - allowed):
+            raise ValueError("Invalid parallel assignment " + str(index) + ": unexpected arguments")
     return calls

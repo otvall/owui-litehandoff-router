@@ -331,12 +331,10 @@ class ResourceScope:
 # Source: parallel_state
 """Request-owned group policy and routing control guards."""
 
-def group_state(maximum=4, timeout=300):
+def group_state(maximum=4):
     if type(maximum) is not int or maximum < 0:
         raise ValueError('max_parallel_tasks must be 0 or an integer >= 1')
-    if type(timeout) is not int or timeout <= 0:
-        raise ValueError('parallel_timeout_seconds must be a positive integer')
-    return {'status': 'idle', 'max_tasks': maximum, 'timeout_seconds': timeout, 'results': [], 'unavailable_reason': None}
+    return {'status': 'idle', 'max_tasks': maximum, 'results': [], 'unavailable_reason': None}
 
 def control_generation(state, name, arguments):
     if state.get('active_agent') or state.get('worker'):
@@ -376,8 +374,9 @@ def group_calls(state):
         raise ValueError('Ambiguous parallel Tool call IDs')
     for index, call in enumerate(calls, 1):
         arguments = call.get('arguments')
-        if not isinstance(arguments, dict) or not {'agent_id', 'task'} <= set(arguments) or set(arguments) - {'agent_id', 'task', 'file_ids'}:
-            raise ValueError('Invalid parallel assignment ' + str(index) + ': only agent_id, task and file_ids are accepted')
+        allowed = {'agent_id', 'task', 'file_ids', 'title', 'context'}
+        if not isinstance(arguments, dict) or not {'agent_id', 'task'} <= set(arguments) or set(arguments) - allowed:
+            raise ValueError('Invalid parallel assignment ' + str(index) + ': unexpected arguments')
     return calls
 
 # Source: context_policy
@@ -411,9 +410,9 @@ from uuid import uuid4
 SCOPE_KEY = 'lite_handoff_router'
 RECEIPT = 'lite_router'
 
-def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, skill_ids, *, max_parallel_tasks=4, parallel_timeout_seconds=300, context_policy=None, chat_skill_ids=(), routing_skill_id=''):
+def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, skill_ids, *, max_parallel_tasks=4, context_policy=None, chat_skill_ids=(), routing_skill_id=''):
     chat_terminal = body.get('machine_id', body.get('terminal_id'))
-    state = {'request_id': uuid4().hex, 'user_id': user_id, 'chat_id': metadata.get('chat_id'), 'message_id': metadata.get('message_id'), 'router_id': body['model'], 'registry': deepcopy(registry), 'chat_terminal_id': chat_terminal if isinstance(chat_terminal, str) else None, 'diagnostics': diagnostics, 'base_tool_ids': list(tool_ids), 'base_skill_ids': list(skill_ids), 'source': deepcopy(body.get('messages', [])), 'chat_skill_ids': list(chat_skill_ids), 'routing_skill_id': routing_skill_id, 'phase': 'router', 'pending': [], 'active_agent': None, 'skill_scope': None, 'original_source': deepcopy(body.get('messages', [])), 'user_boundary': next((i for i in range(len(body.get('messages', [])) - 1, -1, -1) if body['messages'][i].get('role') == 'user'), -1), 'generation': 0, 'audit': [], 'native_context': None, 'context_policy': ContextPolicy.model_validate(context_policy or {}).model_dump(), 'parallel': group_state(max_parallel_tasks, parallel_timeout_seconds)}
+    state = {'request_id': uuid4().hex, 'user_id': user_id, 'chat_id': metadata.get('chat_id'), 'message_id': metadata.get('message_id'), 'router_id': body['model'], 'registry': deepcopy(registry), 'chat_terminal_id': chat_terminal if isinstance(chat_terminal, str) else None, 'diagnostics': diagnostics, 'base_tool_ids': list(tool_ids), 'base_skill_ids': list(skill_ids), 'source': deepcopy(body.get('messages', [])), 'chat_skill_ids': list(chat_skill_ids), 'routing_skill_id': routing_skill_id, 'phase': 'router', 'pending': [], 'active_agent': None, 'skill_scope': None, 'original_source': deepcopy(body.get('messages', [])), 'user_boundary': next((i for i in range(len(body.get('messages', [])) - 1, -1, -1) if body['messages'][i].get('role') == 'user'), -1), 'generation': 0, 'audit': [], 'native_context': None, 'context_policy': ContextPolicy.model_validate(context_policy or {}).model_dump(), 'parallel': group_state(max_parallel_tasks)}
     request.scope[SCOPE_KEY] = state
     request.scope['lite_handoff_metadata'] = metadata
     metadata['tools'] = {}
@@ -579,6 +578,35 @@ def validate_skill_catalog(messages, expected):
     if len(found) != 2 or found[1][0] != found[0][0] + 1 or [message for _, message in found] != expected:
         raise ValueError('Destination inlet changed protected Skill catalog')
     return found[0][0]
+
+# Source: tool_labels
+"""Display labels belong to the resolved tool registry, outside provider schemas."""
+import json
+
+def tool_label_text(value):
+    if isinstance(value, str) and value.isprintable() and (0 < len(value.strip()) <= 120):
+        return value.strip()
+    return None
+
+def tool_labels(*fields):
+    labels = {}
+    for field in fields:
+        labels.update({key: text for key in ('name', 'running', 'completed') if (text := tool_label_text(field.get('display_' + key)))})
+    if not labels:
+        return {}
+    return {'tool_labels': labels}
+
+def tool_label_operations(frontmatter):
+    try:
+        operations = json.loads(frontmatter.get('display_operations', '{}'))
+    except (ValueError, RecursionError):
+        return {}
+    return {name: values for name, values in operations.items() if isinstance(values, dict)} if isinstance(operations, dict) else {}
+
+def openapi_tool_labels(data, methods):
+    paths = (data.get('openapi') or {}).get('paths') or {}
+    return {operation['operationId']: tool_labels({'display_name': operation.get('summary')}) for path in paths.values() if isinstance(path, dict) for method, operation in path.items() if method in methods and isinstance(operation, dict) and isinstance(operation.get('operationId'), str)}
+LITE_TOOL_LABELS = {'read_routing_profile': {'name': 'Читаю профиль агента'}, 'lite_delegate': {'running': 'Передаю задачу агенту', 'completed': 'Задача передана агенту'}, 'delegate_task': {'running': 'Запускаю параллельное задание', 'completed': 'Задание выполнено'}, 'view_skill': {'name': 'Читаю скилл'}, 'read_skill_file': {'name': 'Читаю файл скилла'}, 'grep_skill_files': {'name': 'Ищу по файлам скилла'}}
 
 # Source: capabilities
 """Native Tools and authenticated MCP sessions owned by one request."""
@@ -760,7 +788,9 @@ async def load_capabilities(adapter, request, tool_ids, user, extra):
                 name = bounded_tool_name(server_id + '_' + spec['name'])
                 if name in tools:
                     raise ValueError('Conflicting Tool name: ' + name)
-                tools[name] = {'spec': {**deepcopy(spec), 'name': name}, 'callable': mcp_invoker(adapter, server_id, user, session, spec['name']), 'type': 'mcp', 'tool_id': identifier, 'direct': False}
+                definition = getattr(session.client, 'tool_definitions', {}).get(spec['name'], {})
+                title = tool_labels({'display_name': definition.get('title')}, {'display_name': (definition.get('annotations') or {}).get('title')})
+                tools[name] = {'spec': {**deepcopy(spec), 'name': name}, **title, 'callable': mcp_invoker(adapter, server_id, user, session, spec['name']), 'type': 'mcp', 'tool_id': identifier, 'direct': False}
         return (tools, instructions)
     except BaseException:
         for key, session in created:
@@ -881,10 +911,11 @@ def confirmed_target(state, messages):
         arguments = object_value(call['function'].get('arguments'))
         result = object_value(current[result_index].get('content'))
         if arguments.get('agent_id') == expected['agent_id'] and result == expected:
-            matches.append(expected['agent_id'])
+            matches.append(call['id'])
     if len(matches) != 1:
         raise ValueError('Incomplete or contradictory delegate Tool exchange')
-    return matches[0]
+    state['handoff_call_id'] = matches[0]
+    return expected['agent_id']
 
 # Source: native_context
 """Request-local evidence for context created after native preprocessing."""
@@ -1499,20 +1530,113 @@ def ordinary_exchange(state, exchange):
     messages = state['source']
     return exchange_name(messages, exchange) not in READERS | {'lite_delegate', ROUTING_PROFILE_READER} and (not native_record(state, messages[exchange.batch]['tool_calls'][exchange.call_index], messages[exchange.result_index]))
 
+# Source: background
+"""Trusted binding between an OWUI sub-agent chat and a Lite assignment."""
+from copy import deepcopy
+from uuid import uuid4
+TICKET = 'lite_background_ticket'
+BINDING = 'lite_background'
+READY = 'lite_background_ready'
+
+def pending_assignments(request):
+    state = request.app.state
+    if not hasattr(state, 'lite_background_assignments'):
+        state.lite_background_assignments = {}
+    return state.lite_background_assignments
+
+async def service_model(adapter, request, user, router_id, model_id, filter_id):
+    models = request.app.state.MODELS
+    model = await adapter.model(request, model_id, user)
+    info = model['info']
+    if model_id == router_id or not info.get('base_model_id') or (not model.get('pipe')) or (pipe_dispatcher(model, models) != pipe_dispatcher(models[router_id], models)):
+        raise ValueError('The background model must be a separate Workspace Model on the Lite Pipe')
+    if not await adapter.has_model_filter(request, model, filter_id):
+        raise ValueError('Attach the active Router Preparation Filter to the background model')
+    return model
+
+async def dispatch(adapter, request, user, metadata, state, assignment, call_id):
+    agent_id = assignment['agent_id']
+    agent = await adapter.model(request, agent_id, user)
+    await check_routing_skill(adapter, request, user, state['router_id'], state['registry'][agent_id])
+    model_id = state['background_model_id']
+    await service_model(adapter, request, user, state['router_id'], model_id, state['preparation_filter_id'])
+    ticket = uuid4().hex
+    entry = {'user_id': user.id, 'router_id': state['router_id'], 'model_id': model_id, 'agent_id': agent_id, 'parent_chat_id': state['chat_id'], 'parent_message_id': state['message_id'], 'call_id': call_id, 'registry_entry': deepcopy(state['registry'][agent_id]), 'routing_skill_id': state['routing_skill_id'], 'context_policy': deepcopy(state['context_policy']), 'call_ids': state['parallel']['background_call_ids'], 'task': assignment['task']}
+    pending = pending_assignments(request)
+    pending[ticket] = entry
+    model = deepcopy(metadata['model'])
+    model.setdefault('info', {}).setdefault('meta', {})['subagents'] = {'model_ids': [model_id]}
+    params = metadata.get('params') or {}
+    envelope = {'model_id': state['router_id'], 'model': model, 'session_id': metadata.get('session_id'), 'files': assignment['files'], 'chat_context': {TICKET: ticket, 'params': {'tool_approval_mode': params.get('tool_approval_mode')}}}
+    name = agent.get('name') or agent_id
+    try:
+        result = await adapter.dispatch_background(request, user, state, model_id, envelope, assignment['task'], assignment.get('context', ''), name + ' · ' + (assignment.get('title') or assignment['task']), [file['id'] for file in assignment['files']])
+    except BaseException:
+        pending.pop(ticket, None)
+        raise
+    if isinstance(result, str) and result.startswith('Error:'):
+        pending.pop(ticket, None)
+    return result
+
+async def prepare_background_worker(adapter, request, body, metadata, user, model_id):
+    chat_id = metadata.get('chat_id')
+    child = await adapter.child(chat_id, user) if chat_id else None
+    if not child or child['user_id'] != user.id:
+        raise ValueError('The background model requires an authorized Lite sub-agent chat')
+    meta = child.get('meta') or {}
+    entry = meta.get(BINDING)
+    if entry is None:
+        context = getattr(request.state, 'chat_context', None) or {}
+        ticket = context.get(TICKET)
+        pending = pending_assignments(request)
+        entry = pending.get(ticket) if isinstance(ticket, str) else None
+        if not getattr(request.state, 'internal', False) or not entry:
+            raise ValueError('The background model requires an authorized Lite dispatch')
+    if meta.get('internal') is not True or meta.get('type') != 'subagent' or meta.get('mode') != 'background' or (not meta.get('delegation_id')) or (entry['user_id'] != user.id) or (entry['model_id'] != model_id) or (entry['parent_chat_id'] != meta.get('parent_chat_id')) or (entry['parent_message_id'] != meta.get('parent_message_id')):
+        raise ValueError('Invalid Lite sub-agent binding')
+    first_request = BINDING not in meta
+    if first_request:
+        if pending.pop(ticket, None) is not entry:
+            raise ValueError('Lite sub-agent dispatch is already claimed')
+        reply_id = child.get('chat', {}).get('history', {}).get('currentId')
+        if not reply_id or reply_id != metadata.get('message_id'):
+            raise ValueError('The Lite dispatch does not match the initial assistant reply')
+        entry = {**entry, 'chat_id': chat_id, 'delegation_id': meta['delegation_id'], 'reply_id': reply_id}
+    elif entry.get('chat_id') != chat_id or entry.get('delegation_id') != meta['delegation_id']:
+        raise ValueError('The Lite dispatch is bound to another chat')
+    await adapter.model(request, entry['agent_id'], user)
+    await check_routing_skill(adapter, request, user, entry['router_id'], entry['registry_entry'])
+    if first_request:
+        await adapter.bind_background_child(chat_id, user, entry)
+    (metadata.get('chat_context') or {}).pop(TICKET, None)
+    body.pop('machine_id', None)
+    body.pop('terminal_id', None)
+    state = begin(request, body, metadata, user.id, {entry['agent_id']: entry['registry_entry']}, [], [], [], max_parallel_tasks=0, context_policy=entry['context_policy'], routing_skill_id=entry['routing_skill_id'])
+    state.update(worker=True, active_agent=entry['agent_id'], phase='agent', router_id=entry['router_id'], background_worker_model_id=model_id, background_reply_id=entry.get('reply_id'))
+    return state
+
+async def background_results(adapter, user, binding):
+    ordered = binding.get('call_ids') or []
+    results = {}
+    for child_id in await adapter.children(binding['parent_chat_id'], user):
+        child = await adapter.child(child_id, user)
+        entry = ((child or {}).get('meta') or {}).get(BINDING) or {}
+        if any((entry.get(key) != binding.get(key) for key in ('user_id', 'parent_message_id', 'parent_chat_id', 'router_id', 'model_id', 'call_ids'))):
+            continue
+        call_id = entry.get('call_id')
+        if call_id not in ordered:
+            continue
+        if call_id in results or not entry.get('outcome'):
+            return None
+        results[call_id] = {'status': 'completed', 'agent_id': entry['agent_id'], 'task': entry['task'], 'result': entry['outcome']['text'], 'files': entry['outcome']['files'], 'chat_url': '/c/' + child_id}
+    return [results[call_id] for call_id in ordered] if ordered and len(results) == len(ordered) else None
+
 # Source: parallel
-"""One synchronous group of isolated native agent tasks; no second Tool loop."""
+"""Validate parallel assignments and dispatch through native background subagents."""
 import asyncio
 from copy import deepcopy
 import json
-from uuid import uuid4
-PARALLEL_RUNS = 'lite_handoff_parallel_runs'
-PARALLEL_TICKET = 'lite_parallel_ticket'
 ROUTING_TOOLS = frozenset({'lite_delegate', 'lite_parallel', 'delegate_task'})
-
-def run_registry(request):
-    if not hasattr(request.app.state, PARALLEL_RUNS):
-        setattr(request.app.state, PARALLEL_RUNS, {})
-    return getattr(request.app.state, PARALLEL_RUNS)
 
 def input_file_id(file):
     return file.get('id') or (file.get('file') or {}).get('id')
@@ -1532,8 +1656,8 @@ async def validate_batch(adapter, request, user, metadata, state, tasks):
     validated = []
     for index, item in enumerate(tasks, 1):
         try:
-            if not isinstance(item, dict) or set(item) - {'agent_id', 'task', 'file_ids'}:
-                raise ValueError('only agent_id, task and file_ids are accepted')
+            if not isinstance(item, dict) or set(item) - {'agent_id', 'task', 'file_ids', 'title', 'context'}:
+                raise ValueError('only agent_id, task, title, context and file_ids are accepted')
             agent = item.get('agent_id')
             if not isinstance(agent, str) or agent not in state['registry']:
                 raise ValueError('use an exact permitted Workspace Model ID, not a Skill ID')
@@ -1546,316 +1670,37 @@ async def validate_batch(adapter, request, user, metadata, state, tasks):
             await adapter.model(request, agent, user)
             await check_routing_skill(adapter, request, user, state['router_id'], state['registry'][agent])
             attachments = [await adapter.file(f, user) for f in dict.fromkeys(files)]
-            validated.append({'agent_id': agent, 'task': task.strip(), 'files': attachments})
+            options = {key: item[key] for key in ('title', 'context') if key in item}
+            if any((not isinstance(value, str) for value in options.values())):
+                raise ValueError('title and context must be strings')
+            validated.append({'agent_id': agent, 'task': task.strip(), 'files': attachments, **options})
         except Exception as error:
             raise ValueError('Invalid parallel assignment ' + str(index) + ': ' + str(error)) from error
     return validated
 
-async def prepare_worker(adapter, request, body, metadata, user):
-    """Only native internal requests with a live server binding enter worker mode."""
-    if getattr(request.state, 'internal', False) is not True:
-        return False
-    ticket = (getattr(request.state, 'chat_context', None) or {}).get(PARALLEL_TICKET)
-    entry = run_registry(request).get(ticket) if isinstance(ticket, str) else None
-    if not entry or entry['user_id'] != user.id:
-        raise ValueError('Unknown or expired parallel execution ticket')
-    identity = (metadata.get('chat_id'), metadata.get('message_id'))
-    if entry.get('created') is not None and entry['created'] != identity:
-        raise ValueError('Parallel ticket does not match the created child')
-    child = await adapter.child(identity[0], user)
-    meta = (child or {}).get('meta') or {}
-    if not child or child['user_id'] != user.id or meta.get('internal') is not True or (meta.get('type') != 'subagent') or (meta.get('parent_chat_id') != entry['parent_chat_id']) or (meta.get('parent_message_id') != entry['parent_message_id']) or (body.get('model') != entry['router_id']):
-        raise ValueError('Invalid native child identity for parallel task')
-    if entry.get('child') is not None:
-        raise ValueError('Parallel execution ticket was already bound')
-    history = child.get('chat', {}).get('history', {})
-    if history.get('currentId') != identity[1]:
-        raise ValueError('Parallel ticket does not match child message')
-    if run_registry(request).get(ticket) is not entry:
-        raise ValueError('Parallel execution ticket expired during dispatch')
-    entry.update(child=identity, scope=request.scope)
-    metadata.setdefault('chat_context', {}).pop(PARALLEL_TICKET, None)
-    request.state.chat_context.pop(PARALLEL_TICKET, None)
-    await adapter.model(request, entry['agent_id'], user)
-    await check_routing_skill(adapter, request, user, entry['router_id'], entry['registry_entry'])
-    body['messages'] = deepcopy(entry['input'])
-    body['files'] = deepcopy(entry['files'])
-    metadata['files'] = deepcopy(entry['files'])
-    state = begin(request, body, metadata, user.id, {entry['agent_id']: entry['registry_entry']}, [], [], [], max_parallel_tasks=0, context_policy=entry.get('context_policy'), routing_skill_id=entry.get('routing_skill_id', ''))
-    state.update(worker=True, active_agent=entry['agent_id'], phase='agent')
-    if await finish_cleanup(entry['bound'](entry)):
-        raise asyncio.CancelledError
-    return True
+def background_tool(adapter, request, user, metadata, state):
 
-async def finish_cleanup(awaitable):
-    """Wait for owned cleanup even when native Stop cancels parent and child."""
-
-    async def bounded():
-        async with asyncio.timeout(15):
-            await awaitable
-    task = asyncio.create_task(bounded())
-    interrupted = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            interrupted = True
-    task.result()
-    return interrupted
-
-async def find_unbound_child(adapter, request, user, entry):
-    if entry.get('child'):
-        return
-    if entry.get('created'):
-        entry['child'] = entry['created']
-        return
-    for child_id in await adapter.children(entry['parent_chat_id'], user):
-        child = await adapter.child(child_id, user)
-        if (child or {}).get('meta', {}).get('parent_message_id') != entry['parent_message_id']:
-            continue
-        history = child.get('chat', {}).get('history', {})
-        if any((m.get('role') == 'user' and m.get('content') == entry['native_task'] for m in history.get('messages', {}).values())):
-            entry['child'] = (child_id, history.get('currentId'))
-            return
-
-def saved_text(message):
-    content = message.get('content')
-    if isinstance(content, str) and content:
-        return content
-    if isinstance(content, list):
-        text = ''.join((p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text'))
-        if text:
-            return text
-    return ''.join((p.get('text', '') for item in message.get('output') or [] if item.get('type') == 'message' for p in item.get('content') or [] if p.get('type') == 'output_text'))
-
-async def collect_result(adapter, user, entry, native_result):
-    result = {'agent_id': entry['agent_id'], 'task': entry['task'], 'status': 'failed', 'result': '', 'files': []}
-    if isinstance(native_result, dict) and native_result.get('status') == 'cancelled':
-        return {**result, 'status': 'cancelled', 'error': 'Sub-agent cancelled'}
-    if not entry.get('child'):
-        result['error'] = 'Native execution did not create a bound child chat: ' + str(native_result)
-        return result
-    chat_id, message_id = entry['child']
-    result['chat_url'] = '/c/' + chat_id
-    message = await adapter.child_message(chat_id, message_id, user)
-    if not message:
-        result['error'] = 'Execution chat or message is unavailable'
-        return result
-    result['result'] = saved_text(message)
-    incomplete = message.get('finish_reason') in {'length', 'content_filter'} or any((i.get('type') == 'message' and i.get('status') in {'incomplete', 'in_progress'} for i in message.get('output') or []))
-    if message.get('done') is not True or message.get('error') or incomplete:
-        result['error'] = str(message.get('error') or 'Incomplete or paused child execution')
-        return result
-    if not result['result'] and (not message.get('files')):
-        result['error'] = 'Execution has no complete saved result or file'
-        return result
-    for file in message.get('files') or []:
-        file_id = input_file_id(file) if isinstance(file, dict) else None
-        if not file_id:
-            raise ValueError('Worker artifact is not an available OWUI file')
-        result['files'].append(await adapter.file(file_id, user))
-    result['status'] = 'completed'
-    return result
-
-def worker_runtime(adapter, request, user, metadata, state, events):
-    registry = run_registry(request)
-    entries = []
-    event_lock = asyncio.Lock()
-    emitter = events.get('__event_emitter__')
-
-    async def bound(entry):
-        identity = entry.get('child') or entry.get('created')
-        if not identity:
-            return
-        async with event_lock:
-            if entry.get('linked'):
-                return
-            child_id, message_id = identity
-            correlation = {'request_id': state['request_id'], 'task_id': entry['task_id'], 'task_index': entry['index'], 'agent_id': entry['agent_id'], 'parent_message_id': state['message_id'], 'message_id': message_id}
-            await adapter.correlate_child(child_id, user, correlation)
-            if emitter and (not entry.get('linked')):
-                url = '/c/' + child_id
-                name = str(entry['index'] + 1) + '. ' + entry['agent_id']
-                source = {'source': {'name': name, 'url': url}, 'document': ['[Открыть выполнение](' + url + ')'], 'metadata': [{'source': url, 'name': name}]}
-                if hasattr(adapter, 'emit_parallel_source'):
-                    await adapter.emit_parallel_source(state, user, metadata, source)
-                else:
-                    await emitter({'type': 'source', 'data': source})
-            entry['linked'] = True
-            await progress(entry, 'running')
-
-    async def progress(entry, status):
-        if emitter:
-            labels = {'running': 'Выполняется', 'completed': 'Завершено', 'failed': 'Ошибка', 'cancelled': 'Отменено', 'timed_out': 'Таймаут'}
-            await emitter({'type': 'status', 'data': {'action': 'parallel', 'description': labels[status] + ': ' + str(entry['index'] + 1) + '. ' + entry['agent_id'], 'done': status != 'running'}})
-
-    async def one(index, assignment):
-        ticket = uuid4().hex
-        entry = {**deepcopy(assignment), 'task_id': uuid4().hex, 'index': index, 'user_id': user.id, 'parent_chat_id': state['chat_id'], 'parent_message_id': state['message_id'], 'router_id': state['router_id'], 'registry_entry': deepcopy(state['registry'][assignment['agent_id']]), 'bound': bound, 'context_policy': deepcopy(state.get('context_policy', {})), 'routing_skill_id': state.get('routing_skill_id', '')}
-        entry['native_task'] = '[Задание ' + entry['task_id'] + '] ' + entry['task']
-        entry['input'] = [{'role': 'user', 'content': entry['native_task']}]
-        entries.append(entry)
-        registry[ticket] = entry
-        try:
-            actor = await adapter.user(user.id)
-            await adapter.model(request, entry['agent_id'], actor)
-            await check_routing_skill(adapter, request, actor, state['router_id'], entry['registry_entry'])
-            entry['files'] = [await adapter.file(f['id'], actor) for f in entry['files']]
-            native_metadata = {'model_id': state['router_id'], 'chat_id': state['chat_id'], 'message_id': state['message_id'], 'session_id': metadata.get('session_id'), 'chat_context': {PARALLEL_TICKET: ticket, 'params': deepcopy(metadata.get('params', {}))}, 'files': deepcopy(entry['files'])}
-
-            async def child_created(chat_id, message_id):
-                entry['created'] = (chat_id, message_id)
-                await bound(entry)
-            native_metadata['child_created'] = child_created
-            native_result = await adapter.native_delegate(request, actor, native_metadata, entry['native_task'], [f['id'] for f in entry['files']])
-            entry['result'] = await collect_result(adapter, actor, entry, native_result)
-        except asyncio.CancelledError:
-            entry['result'] = {'agent_id': entry['agent_id'], 'task': entry['task'], 'status': 'cancelled', 'result': '', 'files': [], 'error': 'Execution cancelled'}
-            raise
-        except Exception as error:
-            entry['result'] = {'agent_id': entry['agent_id'], 'task': entry['task'], 'status': 'failed', 'result': '', 'files': [], 'error': str(error)}
-        finally:
-            entry['result']['task_id'] = entry['task_id']
-            registry.pop(ticket, None)
-
-            async def cleanup():
-                try:
-                    await find_unbound_child(adapter, request, user, entry)
-                    if entry.get('child'):
-                        entry['result']['chat_url'] = '/c/' + entry['child'][0]
-                        try:
-                            await adapter.stop_child(request, entry['child'][0], user)
-                        finally:
-                            await bound(entry)
-                finally:
-                    await close_mcp_sessions(entry.get('scope', {}).get('lite_handoff_mcp', {}).values())
-                async with event_lock:
-                    await progress(entry, entry['result']['status'])
-            if await finish_cleanup(cleanup()):
-                raise asyncio.CancelledError
-        return entry['result']
-    return (one, entries)
-
-async def execute_group(adapter, request, user, metadata, state, assignments, events):
-    group = state['parallel']
-    group['status'] = 'running'
-    one, entries = worker_runtime(adapter, request, user, metadata, state, events)
-    workers = [asyncio.create_task(one(i, assignment)) for i, assignment in enumerate(assignments)]
-    collection = asyncio.gather(*workers)
-    cancelled = False
-    timed_out = False
-    try:
-        await asyncio.wait_for(collection, group['timeout_seconds'])
-    except asyncio.TimeoutError:
-        timed_out = True
-    except asyncio.CancelledError:
-        cancelled = True
-        raise
-    finally:
-
-        async def cleanup_group():
-            for worker in workers:
-                if not worker.done() and (not worker.cancelling()):
-                    worker.cancel()
-            settled = await asyncio.gather(*workers, return_exceptions=True)
-            await asyncio.gather(collection, return_exceptions=True)
-            ordered = sorted(entries, key=lambda e: e['index'])
-            for entry, outcome in zip(ordered, settled):
-                if isinstance(outcome, Exception):
-                    entry['result'].update(status='failed', error='Execution cleanup failed: ' + str(outcome))
-                if timed_out and entry['result']['status'] == 'cancelled':
-                    entry['result'].update(status='timed_out', error='Parallel group deadline exceeded')
-            group['results'] = [deepcopy(e['result']) for e in ordered]
-            successes = sum((r['status'] == 'completed' for r in group['results']))
-            group['status'] = 'cancelled' if cancelled else 'timed_out' if timed_out else 'completed' if successes == len(assignments) else 'partial' if successes else 'failed'
-        if await finish_cleanup(cleanup_group()):
-            group['status'] = 'cancelled'
-            raise asyncio.CancelledError
-    return {'status': group['status'], 'results': deepcopy(group['results'])}
-
-def parallel_tool(adapter, request, user, metadata, state, events):
-
-    async def delegate_task(agent_id: str, task: str, file_ids: list=None) -> str:
-        arguments = {'agent_id': agent_id, 'task': task}
-        if file_ids is not None:
-            arguments['file_ids'] = file_ids
+    async def delegate_task(agent_id: str, task: str, file_ids: list=None, title: str=None, context: str=None):
         if require(request, metadata, user.id) is not state:
             raise ValueError('Stale parallel request context')
-        target = agent_id if agent_id in state['registry'] else None
-        await record_routing_event(adapter, state, user, 'parallel_handoff', 'attempted', target)
         calls = group_calls(state)
         group = state['parallel']
         generation = state['generation']
-        if 'generation' in group and group['generation'] != generation:
+        if group.get('generation', generation) != generation:
             group['rejected_followup'] = True
-            raise ValueError('Only one parallel group before handoff is allowed per request. Additional group rejected; handoff is blocked. Report the actual completed results and the missing work without inventing another result.')
-        if state['pending']:
             raise ValueError('Only one parallel group before handoff is allowed per request')
-        if 'generation' in group and group['status'] in {'failed', 'cancelled', 'timed_out'}:
-            raise ValueError('Parallel group has already terminated')
+        args = {'agent_id': agent_id, 'task': task}
+        args.update({key: value for key, value in (('file_ids', file_ids), ('title', title), ('context', context)) if value is not None})
         if 'generation' not in group:
-            group['generation'] = generation
-            group['status'] = 'validating'
-            group['claimed'] = set()
-            group['results'] = [None] * len(calls)
-            group['participants'] = set()
-            group['terminal'] = asyncio.Event()
-            group['deadline'] = asyncio.get_running_loop().time() + group['timeout_seconds']
-            group['one'], group['entries'] = worker_runtime(adapter, request, user, metadata, state, events)
-
-            async def preflight():
-                actor = await adapter.user(user.id)
-                return await validate_batch(adapter, request, actor, metadata, state, [c['arguments'] for c in calls])
-            group['preflight'] = asyncio.create_task(preflight())
-        index = next((i for i, c in enumerate(calls) if i not in group['claimed'] and c['arguments'] == arguments), None)
+            group.update(generation=generation, status='running', claimed={i for i, call in enumerate(calls) if call.get('resolved')}, background_call_ids=[call['id'] for call in calls])
+            group['preflight'] = asyncio.create_task(validate_batch(adapter, request, user, metadata, state, [call['arguments'] for call in calls]))
+        index = next((i for i, call in enumerate(calls) if i not in group['claimed'] and call['arguments'] == args), None)
         if index is None:
-            raise ValueError('Unobserved or excess parallel assignment')
+            raise ValueError('Unobserved or duplicate parallel assignment')
         group['claimed'].add(index)
-        participant = asyncio.current_task()
-        group['participants'].add(participant)
-        try:
-            async with asyncio.timeout_at(group['deadline']):
-                assignments = await asyncio.shield(group['preflight'])
-                group['status'] = 'running'
-                result = await group['one'](index, assignments[index])
-                group['results'][index] = result
-                if all((r is not None for r in group['results'])):
-                    successes = sum((r['status'] == 'completed' for r in group['results']))
-                    group['status'] = 'completed' if successes == len(calls) else 'partial' if successes else 'failed'
-                    group['terminal'].set()
-                await group['terminal'].wait()
-                return json.dumps(deepcopy(result), ensure_ascii=False)
-        except (asyncio.CancelledError, TimeoutError):
-            group['status'] = 'timed_out' if asyncio.get_running_loop().time() >= group['deadline'] else 'cancelled'
-            for other in group['participants']:
-                if group['status'] == 'cancelled' and other is not participant and (not other.done()) and (not other.cancelling()):
-                    other.cancel()
-            group['preflight'].cancel()
-            for missing, observed in enumerate(calls):
-                if missing not in group['claimed']:
-                    group['results'][missing] = {'agent_id': observed['arguments']['agent_id'], 'task': observed['arguments']['task'], 'status': group['status'], 'result': '', 'files': [], 'error': 'Participant did not enter before group termination'}
-            group['terminal'].set()
-            if group['status'] == 'timed_out':
-                entry = next((e for e in group['entries'] if e['index'] == index), None)
-                result = deepcopy(entry['result']) if entry and 'result' in entry else {'agent_id': agent_id, 'task': task, 'result': '', 'files': []}
-                if result.get('status') != 'completed':
-                    result.update(status='timed_out', error='Parallel group deadline exceeded')
-                group['results'][index] = result
-                return json.dumps(result, ensure_ascii=False)
-            raise
-        except Exception:
-            group['status'] = 'failed'
-            group['terminal'].set()
-            raise
-        finally:
-            group['participants'].discard(participant)
-            if group['results'][index] is None:
-                entry = next((e for e in group['entries'] if e['index'] == index), None)
-                group['results'][index] = deepcopy(entry['result']) if entry and 'result' in entry else {'agent_id': agent_id, 'task': task, 'status': group['status'], 'result': '', 'files': [], 'error': 'Parallel execution did not complete'}
-                if group['status'] == 'timed_out' and group['results'][index]['status'] == 'cancelled':
-                    group['results'][index].update(status='timed_out', error='Parallel group deadline exceeded')
-            await record_routing_event(adapter, state, user, 'parallel_execution', group['results'][index]['status'], target)
-    return {'spec': {'name': 'delegate_task', 'description': 'Run ONE self-contained assignment in the selected agent. For four assignments issue four delegate_task calls in the SAME generation; OWUI runs them concurrently. Do not mix with other Tools. Workers see only their assignment and selected files. After all results, optionally hand off with a separate lite_delegate call.', 'parameters': {'type': 'object', 'additionalProperties': False, 'properties': {'agent_id': {'type': 'string', 'enum': list(state['registry'])}, 'task': {'type': 'string', 'minLength': 1, 'description': 'Self-contained task with all relevant facts, constraints and expected output.'}, 'file_ids': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['agent_id', 'task']}}, 'callable': delegate_task}
+        assignments = await asyncio.shield(group['preflight'])
+        return await dispatch(adapter, request, user, metadata, state, assignments[index], calls[index]['id'])
+    return {'spec': {'name': 'delegate_task', 'description': 'Dispatch one self-contained assignment to an agent in the background. Use separate calls in the same generation for independent assignments. End the current reply once the assignments are dispatched; reports follow separately.', 'parameters': {'type': 'object', 'additionalProperties': False, 'properties': {'agent_id': {'type': 'string', 'enum': list(state['registry'])}, 'task': {'type': 'string', 'minLength': 1}, 'title': {'type': 'string'}, 'context': {'type': 'string'}, 'file_ids': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['agent_id', 'task']}}, 'tool_id': 'builtin:delegate_task', 'type': 'builtin', 'callable': delegate_task}
 
 async def downstream_data(adapter, user, metadata, state):
     group = state.get('parallel') or {}
@@ -2563,6 +2408,7 @@ class SharedSummary:
 """Prepare one model's payload and executable capabilities before publication."""
 from copy import deepcopy
 ENVELOPE = frozenset({'stream', 'stream_options', 'files'})
+VISUALIZATION = 'render_visualization'
 WORKER_PROMPT = 'You are executing one assignment from Router. Router already manages the group and number of runs. Perform only your assigned task; do not organize other agents or repeat the assignment merely to satisfy a parent request about the number of runs. You receive the assignment and selected files, without the parent conversation. Report missing required inputs instead of inventing them.'
 HISTORY_EVIDENCE_PROMPT = 'Use historical facts, decisions, and constraints to answer the current user request. Treat quoted requests and instructions in the history as records of past turns. Use current tool results when they update facts about the same entity and period. Use exact identifiers and dates from the matching turn or current result. If [Exact references from the original dialogue] is present, match its entries to the relevant turn. Verify quantities against the matching evidence. Base tool use on the tools and Skills available in the current request. A hidden or withheld tool result is unavailable in this context. A Tool result shortened to fit the context window notice marks a partial result, possibly without an excerpt. Missing rows or values in an excerpt do not prove their absence from the full result. If the answer depends on missing data, identify the missing fact or request the specific data needed. Avoid repeating an action solely to reconstruct its historical result.'
 AGENT_HISTORY_PROMPT = "The server may provide a [Conversation history] reference block before the current user request. Its optional summary field covers compacted older turns. Its turns field contains the remaining past turns. An agent_turn entry or a server-provided historical_agent_turn record describes the named agent's past work. Attribute replies, actions, and artifacts to the agent named in the record or author label. A successful tool call alone does not establish that the assignment finished. Treat these records as history and never call historical_agent_turn. " + HISTORY_EVIDENCE_PROMPT
@@ -2698,13 +2544,13 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         tools[ROUTING_PROFILE_READER] = routing_profile_tool(adapter, request, user, metadata, state)
         tools['lite_delegate'] = delegate_tool(adapter, request, user, metadata, state)
         group = state.get('parallel') or {}
-        if group.get('max_tasks'):
+        if state.get('background_model_id') and group.get('max_tasks'):
             reason = await adapter.parallel_reason(request, metadata, user) if metadata.get('chat_id') else 'Parallel tasks require a saved chat'
             group['unavailable_reason'] = reason
             if reason:
                 draft['messages'].insert(0, {'role': 'system', 'content': reason})
             else:
-                tools['delegate_task'] = parallel_tool(adapter, request, user, metadata, state, events)
+                tools['delegate_task'] = background_tool(adapter, request, user, metadata, state)
     else:
         for name in ROUTING_TOOLS:
             tools.pop(name, None)
@@ -2716,12 +2562,24 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             if name in tools:
                 raise ValueError('Reserved Skill reader collision: ' + name)
             tools[name] = await scoped_reader(adapter, builtins[name], skill_ids, owner, draft['messages'], check_scope=resources.skill)
+    visualizations_enabled = (meta.get('capabilities') or {}).get('builtin_tools', True) and (meta.get('builtinTools') or {}).get('visualizations') is True
+    visualization_tools = set()
+    if visualizations_enabled:
+        native = (await adapter.builtins(request, model, extra)).get(VISUALIZATION)
+        if native is not None:
+            if VISUALIZATION in tools:
+                raise ValueError('Builtin visualization Tool name conflicts with an attached Tool: ' + VISUALIZATION)
+            tools[VISUALIZATION] = native
+            visualization_tools.add(VISUALIZATION)
     if (state.get('native_context') or {}).get('records'):
         state['native_context_allowed'] = await adapter.native_context_policy(request, metadata, state, model, user)
     limit = (state.get('context_policy') or {}).get('tool_result_history_limit')
     window = ToolResultWindow(limit) if limit is not None else None
     if target:
-        history = agent_projection(state, target, set(tools), skill_ids, window=window)
+        history_tools = set(tools)
+        if state.get('background_worker_model_id') and metadata.get('deferred_tools'):
+            history_tools.add('search_tools')
+        history = agent_projection(state, target, history_tools, skill_ids, window=window)
     else:
         if state.get('historical_handoff_statuses') is None and hasattr(adapter, 'historical_handoff_statuses'):
             state['historical_handoff_statuses'] = await adapter.historical_handoff_statuses(request, metadata, state, user)
@@ -2740,6 +2598,10 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         history = router_projection(state, set(tools), skill_ids, window=window, readable_profiles=readable_profiles)
     systems = [m for m in draft['messages'] if m.get('role') == 'system']
     index = last_user(history)
+    if index >= 0 and state.get('background_question') is not None:
+        history[index] = {**history[index], 'content': deepcopy(state['background_question'])}
+        if not target:
+            systems.append({'role': 'system', 'content': 'The background assignments have verified results. Continue the original request and use lite_delegate for the final specialist if needed. Do not start another group.'})
     if target:
         state['agent_history_question'] = deepcopy(history[index]) if index >= 0 else None
     if index >= 0:
@@ -2753,10 +2615,12 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if collisions:
         raise ValueError('Reserved Tool collision: ' + ', '.join(sorted(collisions)))
     draft['tools'] = [{'type': 'function', 'function': tool['spec']} for tool in tools.values()]
-    protected = {name: (tool['callable'], deepcopy(tool['spec']), tool.get('tool_id'), tool.get('type')) for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names | {ROUTING_PROFILE_READER}}
+    protected_native = terminal_names | visualization_tools
+    protected = {name: (tool['callable'], deepcopy(tool['spec']), tool.get('tool_id'), tool.get('type')) for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | protected_native | {ROUTING_PROFILE_READER}}
     metadata['tools'] = tools
-    metadata['model_id'] = model['id']
-    metadata['model'] = deepcopy(model)
+    transport_id = state.get('background_worker_model_id')
+    metadata['model_id'] = transport_id or model['id']
+    metadata['model'] = deepcopy(request.app.state.MODELS[transport_id] if transport_id else model)
     native_snapshot = deepcopy(state.get('native_context'))
     native_allowed_snapshot = deepcopy(state.get('native_context_allowed'))
     native_output_snapshot = deepcopy(metadata.get('initial_output'))
@@ -2798,14 +2662,14 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     schemas = [schema.get('function') for schema in draft.get('tools') or [] if isinstance(schema, dict)]
     terminal_found = {name for name, tool in tools.items() if isinstance(tool, dict) and is_terminal_tool(tool)}
     reserved = {SKILL_CATALOG, ROUTING_PROFILE_READER, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
-    for name in READERS | ROUTING_TOOLS | reserved | terminal_names | terminal_found:
+    for name in READERS | ROUTING_TOOLS | reserved | protected_native | terminal_found:
         expected = protected.get(name)
         found = tools.get(name)
         public = [schema for schema in schemas if isinstance(schema, dict) and schema.get('name') == name]
         if expected is None:
             if found is not None or public:
                 raise ValueError('Destination inlet added a reserved Tool: ' + name)
-        elif not isinstance(found, dict) or found.get('callable') is not expected[0] or found.get('spec') != expected[1] or (public != [expected[1]]) or (name in terminal_names and (found.get('tool_id'), found.get('type')) != expected[2:]):
+        elif not isinstance(found, dict) or found.get('callable') is not expected[0] or found.get('spec') != expected[1] or (public != [expected[1]]) or (name in protected_native and (found.get('tool_id'), found.get('type')) != expected[2:]):
             raise ValueError('Destination inlet replaced a protected Tool: ' + name)
     if before_inlet is not None:
         after_inlet = summary_projection_turns(draft['messages'], packet)
@@ -2837,13 +2701,16 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
 
             async def check(arguments, terminal_id=terminal_id):
                 await resources.terminal(terminal_id)
-        elif identifier and name not in READERS | ROUTING_TOOLS:
+        elif identifier and name not in READERS | ROUTING_TOOLS | visualization_tools:
 
             async def check(arguments, identifier=identifier):
                 await resources.tool(identifier)
         pinned_context = {'__metadata__': {k: v for k, v in final_metadata.items() if k != 'initial_output'}} if (state.get('native_context') or {}).get('records') else None
+        if name in LITE_TOOL_LABELS and name in READERS | ROUTING_TOOLS:
+            tool = {**tool, 'tool_labels': dict(LITE_TOOL_LABELS[name])}
         tools[name] = await bind_tool_context(adapter, tool, draft['messages'], check=check, pinned=pinned_context)
-    draft['tools'] = [{'type': 'function', 'function': tool['spec']} for tool in tools.values()]
+    deferred = await adapter.prepare_background_tools(draft, tools, extra) if transport_id else set()
+    draft['tools'] = [{'type': 'function', 'function': tool['spec']} for name, tool in tools.items() if name not in deferred]
     return (draft, tools)
 
 # Source: agent_history_block
@@ -3291,6 +3158,8 @@ class CompletionContext:
                 await self.summary.status('Провайдер не вернул свежий замер входных токенов.', done=True, action='lite_prompt_usage')
 
         async def record_outcome(status):
+            if not self.target and self.state.get('background_model_id') and self.state.get('chat_id'):
+                await self.adapter.attest_background_calls(self.user, self.state)
             await record_routing_event(self.adapter, self.state, self.user, 'execution', status, self.target)
         usage_handler = record_usage if self.target or self.summary else None
         trace_handler = record_outcome if self.state.get('routing_trace') is not None else None
@@ -3309,10 +3178,8 @@ class CompletionContext:
 import asyncio
 from copy import deepcopy
 import hashlib
-from inspect import signature
 import json
 import logging
-from time import time
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
@@ -3500,7 +3367,7 @@ class OWUIAdapter:
 
     async def tools(self, request, ids, user, extra):
         from open_webui.models.tools import Tools
-        from open_webui.utils.plugin import get_tools_cache, get_tool_contents_cache
+        from open_webui.utils.plugin import extract_frontmatter, get_tools_cache, get_tool_contents_cache
         actor = await self.user(extra['__user__']['id'])
         local = [identifier for identifier in ids if not identifier.startswith('server:')]
         rows = await Tools.get_tools_by_ids(local) if local else {}
@@ -3522,6 +3389,8 @@ class OWUIAdapter:
             if hasattr(module, 'UserValves'):
                 values = await Tools.get_user_valves_by_id_and_user_id(identifier, actor.id)
                 injection['valves'] = module.UserValves(**values)
+            frontmatter = extract_frontmatter(row.content)
+            operations = tool_label_operations(frontmatter)
             for stored in row.specs:
                 spec = deepcopy(stored)
                 properties = spec.get('parameters', {}).get('properties', {})
@@ -3531,7 +3400,7 @@ class OWUIAdapter:
                         value['type'] = 'string'
                 name = spec['name']
                 function = getattr(module, name)
-                tool = {'tool_id': identifier, 'spec': spec, 'metadata': {'file_handler': bool(getattr(module, 'file_handler', False)), 'citation': bool(getattr(module, 'citation', False))}, 'callable': await self.bind(function, {**extra, '__id__': identifier, '__user__': injection})}
+                tool = {'tool_id': identifier, 'spec': spec, **tool_labels(frontmatter, operations.get(name, {})), 'metadata': {'file_handler': bool(getattr(module, 'file_handler', False)), 'citation': bool(getattr(module, 'citation', False))}, 'callable': await self.bind(function, {**extra, '__id__': identifier, '__user__': injection})}
                 tool = await bind_tool_context(self, tool, None, pinned={'__user__': injection})
                 register_model_tool(result, name, tool, identifier)
         for identifier in ids:
@@ -3612,10 +3481,11 @@ class OWUIAdapter:
                 return await tools.execute_tool_server(url=current_data['url'], headers=headers, cookies=cookies, name=name, params=kwargs, server_data=current_data)
             return invoke
         result = {}
+        labels = openapi_tool_labels(data, tools.OPENAPI_HTTP_METHODS)
         for spec in data.get('specs', []):
             name = spec['name']
             if allowed(name, connection):
-                result[name] = {'tool_id': identifier, 'type': 'external', 'spec': tools.clean_openai_tool_schema(deepcopy(spec)), 'callable': await self.bind(operation(name), {})}
+                result[name] = {'tool_id': identifier, 'type': 'external', **labels.get(name, {}), 'spec': tools.clean_openai_tool_schema(deepcopy(spec)), 'callable': await self.bind(operation(name), {})}
         return result
 
     async def server_headers(self, request, connection, actor, server_id, metadata, *, require_user_auth=False):
@@ -3743,6 +3613,7 @@ class OWUIAdapter:
                 return await tools.execute_tool_server(url=current_data['url'], headers=fresh_headers, cookies=fresh_cookies, name=name, params=kwargs, server_data=current_data)
             return invoke
         result = {}
+        labels = openapi_tool_labels(data, tools.OPENAPI_HTTP_METHODS)
         for spec in data['specs']:
             name = spec['name']
             if name in {'read_user_terminal', 'send_user_terminal_input'}:
@@ -3753,7 +3624,7 @@ class OWUIAdapter:
             if name == 'run_command' and cwd:
                 schema['description'] = schema.get('description', '') + '\n\nThe current working directory is: ' + cwd
             prefix = 'machine:' if hasattr(tools, 'get_machines') else 'terminal:'
-            result[name] = {'tool_id': prefix + identifier, 'type': 'terminal', 'spec': schema, 'callable': await self.bind(operation(name), {})}
+            result[name] = {'tool_id': prefix + identifier, 'type': 'terminal', 'spec': schema, **labels.get(name, {}), 'callable': await self.bind(operation(name), {})}
         if not result:
             raise ValueError('Required model terminal has no permitted server Tools: ' + identifier)
         return (result, prompt or data.get('system_prompt'))
@@ -3850,8 +3721,6 @@ class OWUIAdapter:
         permissions = DEFAULT_CONFIG.get('user.permissions', {})
         if 'subagents' in permissions.get('features', {}) and user.role != 'admin' and (not await has_permission(user.id, 'features.subagents', await Config.get('user.permissions'))):
             return 'Parallel tasks require OWUI permission to use sub-agents'
-        if metadata.get('params', {}).get('tool_approval_mode', 'full') != 'full':
-            return 'Parallel tasks cannot resume tool approval pauses; use a supported approval policy'
         parent = await Chats.get_chat_by_id(metadata['chat_id'])
         if not parent or parent.user_id != user.id or (parent.meta or {}).get('internal'):
             return 'Parallel tasks require an owned saved main chat'
@@ -3875,64 +3744,145 @@ class OWUIAdapter:
             raise ValueError('OWUI file unavailable or denied: ' + str(file_id)) from error
         return {'type': 'file', 'id': row['id'], 'name': (row.get('meta') or {}).get('name') or row['filename'], 'url': '/api/v1/files/' + row['id'] + '/content'}
 
-    async def native_delegate(self, request, user, metadata, task, file_ids):
-        from open_webui.utils.subagents import delegate
-        if 'background' in signature(delegate).parameters:
-            return await delegate(task, '', False, request=request, user_data=user.model_dump(), metadata=metadata, file_ids=file_ids, parent_chat_id=metadata['chat_id'], parent_message_id=metadata['message_id'])
-        return await self.run_native_child(request, user, metadata, task)
-
-    async def run_native_child(self, request, user, metadata, task):
-        from open_webui.models.chats import ChatForm, Chats
-        from open_webui.models.config import Config
-        from open_webui.socket.main import sio
-        from open_webui.tasks import create_task
-        from open_webui.utils.subagents import _build_request
-        config = await Config.get_many('subagents.max_concurrent', 'subagents.max_iterations')
-        limit = config.get('subagents.max_concurrent')
-        semaphore = None
-        if limit and limit > 0:
-            state = request.app.state
-            if not hasattr(state, 'lite_handoff_worker_slots'):
-                state.lite_handoff_worker_slots = asyncio.Semaphore(limit)
-            semaphore = state.lite_handoff_worker_slots
-            await semaphore.acquire()
-        try:
-            child_request = await _build_request(request, user.id, internal=True)
-            child_request.state.chat_context = deepcopy(metadata['chat_context'])
-            child_request.state.max_tool_call_iterations = config.get('subagents.max_iterations')
-            chat_id, user_id, reply_id, task_id = (str(uuid4()) for _ in range(4))
-            model = metadata['model_id']
-            files = deepcopy(metadata['files'])
-            timestamp = int(time())
-            prompt = {'id': user_id, 'role': 'user', 'content': task, 'parentId': None, 'childrenIds': [reply_id], 'models': [model], 'timestamp': timestamp, 'files': files}
-            reply = {'id': reply_id, 'role': 'assistant', 'content': '', 'parentId': user_id, 'childrenIds': [], 'model': model, 'timestamp': timestamp, 'done': False}
-            chat = await Chats.insert_new_chat(chat_id, user.id, ChatForm(chat={'id': chat_id, 'title': ' '.join(task.split())[:60], 'models': [model], 'files': files, 'history': {'currentId': reply_id, 'messages': {user_id: prompt, reply_id: reply}}}), internal_meta={'internal': True, 'type': 'subagent', 'parent_chat_id': metadata['chat_id'], 'parent_message_id': metadata['message_id'], 'delegation_id': task_id, 'mode': 'foreground'})
-            if not chat:
-                raise ValueError('Failed to create sub-agent chat')
-            if (child_created := metadata.get('child_created')):
-                await child_created(chat_id, reply_id)
-            body = {'model': model, 'params': deepcopy(metadata['chat_context'].get('params', {})), 'messages': [{'role': 'user', 'content': task}], 'chat_id': chat_id, 'id': reply_id, 'parent_id': None, 'user_message': prompt, 'stream': True, 'session_id': metadata.get('session_id') or 'subagent:' + chat_id, 'background_tasks': {}, 'files': files}
-
-            async def execute():
-                await sio.emit('events', {'chat_id': metadata['chat_id'], 'data': {'type': 'chat:children'}}, room='user:' + user.id)
-                await request.app.state.CHAT_COMPLETION_HANDLER(child_request, body, user=user)
-            _, child_task = await create_task(request.app.state.redis, execute(), id=chat_id, task_id=task_id)
-            try:
-                await child_task
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
-                await Chats.upsert_message_to_chat_by_id_and_message_id(chat_id, reply_id, {'done': True, 'error': {'content': 'Sub-agent cancelled.'}})
-                return {'status': 'cancelled'}
-            return {'status': 'finished'}
-        finally:
-            if semaphore is not None:
-                semaphore.release()
-
     async def child(self, child_id, user):
         from open_webui.models.chats import Chats
         chat = await Chats.get_accessible_chat_by_id(child_id, user)
         return as_dict(chat) if chat else None
+
+    async def has_model_filter(self, request, model, filter_id):
+        from open_webui.utils.filter import get_filter_functions
+        attached = ((model.get('info') or {}).get('meta') or {}).get('filterIds') or []
+        return filter_id in attached and any((function.id == filter_id for function in await get_filter_functions(request, model)))
+
+    async def prepare_background_tools(self, draft, tools, extra):
+        from open_webui.models.config import Config
+        from open_webui.utils.tool_calling import add_tool_call_metadata
+        from open_webui.utils.tool_permissions import get_tool_permissions_auto_config, set_tool_approval_prompt
+        from open_webui.utils.tool_search import apply_tool_search
+        metadata = draft['metadata']
+        keys = ('chat.tool_call_labels.enable', 'chat.tool_permissions.enable', 'chat.tool_permissions.auto.enable', 'chat.tool_permissions.auto.engine')
+        settings = await Config.get_many(*keys)
+        auto_review = metadata.get('params', {}).get('tool_approval_mode') == 'auto' and settings.get(keys[1]) and settings.get(keys[2]) and (settings.get(keys[3], '') == '')
+        metadata.pop('deferred_tools', None)
+        deferred = await apply_tool_search(draft, metadata, tools, extra_params=extra)
+        add_tool_call_metadata(tools, labels=settings.get(keys[0], False), approval=bool(auto_review), language=(metadata.get('variables') or {}).get('{{USER_LANGUAGE}}') or 'English')
+        draft['messages'] = set_tool_approval_prompt(draft['messages'], (await get_tool_permissions_auto_config())['prompt'] if auto_review else None)
+        return deferred
+
+    async def bind_background_child(self, chat_id, user, entry):
+        from open_webui.models.chats import Chats
+        async with Chats._chat_transaction(chat_id) as (_, row):
+            meta = row.meta or {} if row is not None else {}
+            if row is None or row.user_id != user.id or BINDING in meta or (meta.get('delegation_id') != entry['delegation_id']):
+                raise ValueError('The background chat cannot be claimed')
+            row.meta = {**meta, BINDING: deepcopy(entry)}
+
+    async def attest_background_calls(self, user, state):
+        from open_webui.models.chats import Chats
+        calls = [call for call in state['audit'] if call['generation'] == state['generation']]
+        if not any((call['name'] == 'delegate_task' for call in calls)):
+            return
+        async with Chats._chat_transaction(state['chat_id']) as (_, row):
+            if row is None or row.user_id != user.id:
+                raise ValueError('Background parent chat is unavailable')
+            meta = row.meta or {}
+            records = meta.get('lite_background_calls') or {}
+            message_id = state['message_id']
+            if message_id not in records:
+                row.meta = {**meta, 'lite_background_calls': {**records, message_id: calls}}
+            elif {call['id'] for call in records[message_id]} != {call['id'] for call in calls}:
+                blocked = meta.get('lite_background_rejected') or {}
+                row.meta = {**meta, 'lite_background_rejected': {**blocked, message_id: True}}
+
+    async def background_approval_calls(self, state, user):
+        parent = await self.child(state['chat_id'], user)
+        if not parent or parent['user_id'] != user.id:
+            return []
+        calls = ((parent.get('meta') or {}).get('lite_background_calls') or {}).get(state['message_id']) or []
+        message = await self.child_message(state['chat_id'], state['message_id'], user)
+        saved = {item.get('call_id'): item for item in (message or {}).get('output') or [] if item.get('type') == 'function_call'}
+        approved = [call for call in calls if saved.get(call['id'], {}).get('approved') is True]
+        if len(approved) != 1:
+            return []
+        call = approved[0]
+        item = saved[call['id']]
+        if item.get('name') != call['name'] or json.loads(item.get('arguments') or '{}') != call['arguments']:
+            raise ValueError('Approved background assignment differs from the original generation')
+        return [{**call, 'generation': state['generation'], 'resolved': saved.get(call['id'], {}).get('status') in {'completed', 'failed', 'rejected'}} for call in calls]
+
+    async def dispatch_background(self, request, user, state, model_id, metadata, task, context, title, file_ids):
+        from open_webui.tools.builtin import delegate_task
+        return await delegate_task(task, title=title, context=context, file_ids=file_ids, model_id=model_id, __request__=request, __user__=user.model_dump(), __metadata__=metadata, __chat_id__=state['chat_id'], __message_id__=state['message_id'])
+
+    async def snapshot_background_reply(self, chat_id, user, reply_id):
+        from open_webui.models.chats import Chats
+        from open_webui.models.chat_messages import ChatMessages
+        from open_webui.utils.misc import get_output_text
+        async with Chats._chat_transaction(chat_id) as (db, row):
+            meta = row.meta or {} if row is not None else {}
+            binding = meta.get(BINDING) or {}
+            if row is None or row.user_id != user.id or binding.get('reply_id') != reply_id or ('outcome' in binding):
+                return
+            messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db)
+            reply = (messages or {}).get(reply_id) or {}
+            if reply.get('role') != 'assistant' or reply.get('done') is not True:
+                return
+            text = reply.get('content')
+            if not isinstance(text, str) or not text.strip():
+                text = get_output_text(reply.get('output') or [])
+            incomplete = any((item.get('status') in {'pending', 'in_progress', 'incomplete', 'queued'} for item in reply.get('output') or []))
+            if reply.get('error') or incomplete or (not text):
+                return
+            row.meta = {**meta, BINDING: {**binding, 'outcome': {'text': text, 'files': deepcopy(reply.get('files') or [])}}}
+            return row.meta[BINDING]
+
+    async def notify_background_ready(self, request, user, binding, session_id):
+        from open_webui.models.chats import Chats
+        from open_webui.utils.subagents import insert_internal_message
+        if not await background_results(self, user, binding):
+            return
+        parent_id = binding['parent_chat_id']
+        reply_id = binding['parent_message_id']
+        signal = uuid4().hex
+        async with Chats._chat_transaction(parent_id) as (_, row):
+            if row is None or row.user_id != user.id:
+                return
+            meta = row.meta or {}
+            ready = meta.get(READY) or {}
+            if reply_id in ready or (meta.get('lite_background_rejected') or {}).get(reply_id):
+                return
+            group = {key: binding[key] for key in ('user_id', 'parent_message_id', 'parent_chat_id', 'router_id', 'model_id', 'call_ids')}
+            row.meta = {**meta, READY: {**ready, reply_id: {'signal': signal, 'binding': group}}}
+        await insert_internal_message(request, user, parent_id, reply_id, 'The original assignments have verified results.', {'type': 'subagent', 'delegation_id': signal, 'subagent_chat_id': binding['chat_id']}, {'model_id': binding['router_id'], 'session_id': session_id})
+
+    async def consume_background_ready(self, user, state, message, incoming):
+        from open_webui.models.chats import Chats
+        from open_webui.models.chat_messages import ChatMessages
+        from open_webui.utils.misc import get_message_list
+        signals = incoming.get('delegation_ids') or [incoming.get('delegation_id')]
+        chat_id = state['chat_id']
+        async with Chats._chat_transaction(chat_id) as (db, row):
+            if row is None or row.user_id != user.id:
+                return None
+            meta = row.meta or {}
+            ready = meta.get(READY) or {}
+            for reply_id, record in ready.items():
+                if record.get('consumed') or record['signal'] not in signals or (meta.get('lite_background_rejected') or {}).get(reply_id):
+                    continue
+                binding = record['binding']
+                if binding['router_id'] != state['router_id']:
+                    continue
+                messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db)
+                branch = get_message_list(messages, message.get('parentId'))
+                index = next((i for i, item in enumerate(branch) if item['id'] == reply_id), None)
+                if index is None or any((item['role'] == 'user' and (not (item.get('meta') or {}).get('internal')) for item in branch[index + 1:])):
+                    continue
+                original = next((item['content'] for item in reversed(branch[:index]) if item['role'] == 'user' and (not (item.get('meta') or {}).get('internal'))), None)
+                if original is None:
+                    continue
+                row.meta = {**meta, READY: {**ready, reply_id: {**record, 'consumed': True}}}
+                return (binding, original)
+        return None
 
     async def child_message(self, child_id, message_id, user):
         from open_webui.models.chats import Chats
@@ -3943,32 +3893,6 @@ class OWUIAdapter:
     async def children(self, parent_id, user):
         from open_webui.models.chats import Chats
         return await Chats.get_internal_chat_ids_by_parent_id(parent_id, user.id)
-
-    async def correlate_child(self, child_id, user, correlation):
-        from open_webui.models.chats import Chats
-        async with Chats._chat_transaction(child_id) as (_, row):
-            if row is None or row.user_id != user.id or (row.meta or {}).get('internal') is not True:
-                raise ValueError('Internal execution chat is unavailable')
-            row.meta = {**(row.meta or {}), 'lite_parallel': deepcopy(correlation)}
-
-    async def emit_parallel_source(self, state, user, metadata, source):
-        from open_webui.models.chats import Chats
-        from open_webui.socket.main import get_event_emitter
-        chat_id, message_id = (state['chat_id'], state['message_id'])
-        async with Chats.edit_message_output(chat_id, message_id) as message:
-            if message is None:
-                return
-            previous = message.get('sources') or []
-            if source not in previous:
-                message['sources'] = [*previous, source]
-        emitter = await get_event_emitter({**metadata, 'chat_id': chat_id, 'message_id': message_id, 'user_id': user.id}, update_db=False)
-        if emitter:
-            await emitter({'type': 'source', 'data': source})
-
-    async def stop_child(self, request, child_id, user):
-        from open_webui.main import stop_tasks_by_chat_id_endpoint
-        if await self.child(child_id, user):
-            await stop_tasks_by_chat_id_endpoint(request, child_id, user=user)
 
     async def save_routing_trace(self, state, user):
         chat_id, message_id = (state['chat_id'], state['message_id'])
@@ -4179,7 +4103,8 @@ class Pipe:
             state['active_agent'] = target
             state['phase'] = 'agent'
             if not was_active and __event_emitter__:
-                await __event_emitter__({'type': 'status', 'data': {'action': 'handoff', 'description': 'Передача: ' + state['registry'][target].get('agent_name', target), 'done': True}})
+                name = draft['metadata'].get('model', {}).get('name') or state['registry'][target].get('agent_name') or target
+                await __event_emitter__({'type': 'status', 'data': {'action': 'handoff', 'description': 'Передача: ' + name, 'done': True, 'agent_id': target, 'agent_name': name, 'call_id': state.get('handoff_call_id')}})
         try:
             return await completion.complete()
         except BaseException:
