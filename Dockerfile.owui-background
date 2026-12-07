@@ -1,7 +1,0 @@
-FROM ghcr.io/open-webui/open-webui@sha256:f5c36d2d6c39fa6dac100ef6907d741b9571ab3d7be2368a06fa6fc13c35e25f
-
-COPY build/_app/ /app/build/_app/
-COPY build/index.html /app/build/index.html
-COPY backend/open_webui/main.py /app/backend/open_webui/main.py
-COPY backend/open_webui/routers/chats.py /app/backend/open_webui/routers/chats.py
-COPY backend/open_webui/utils/subagents.py /app/backend/open_webui/utils/subagents.py
