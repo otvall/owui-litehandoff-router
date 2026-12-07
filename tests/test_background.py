@@ -1,8 +1,10 @@
 from copy import deepcopy
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from lite_handoff_router.background import BINDING, TICKET, background_results, pending_assignments, prepare_background_worker
+from lite_handoff_router.entrypoints import router_preparation
 
 
 class BackgroundBindingTest(unittest.IsolatedAsyncioTestCase):
@@ -10,7 +12,7 @@ class BackgroundBindingTest(unittest.IsolatedAsyncioTestCase):
         self.app = SimpleNamespace(state=SimpleNamespace())
         self.user = SimpleNamespace(id="actor")
         self.child_rows = {
-            name: {"user_id": "actor", "chat": {"history": {"currentId": "initial"}}, "meta": {
+            name: {"user_id": "actor", "chat": {"models": ["worker"], "history": {"currentId": "initial"}}, "meta": {
                 "internal": True, "type": "subagent", "mode": "background",
                 "parent_chat_id": "parent", "parent_message_id": "reply",
                 "delegation_id": name,
@@ -23,9 +25,13 @@ class BackgroundBindingTest(unittest.IsolatedAsyncioTestCase):
             "parent_chat_id": "parent", "parent_message_id": "reply", "call_id": "call",
             "registry_entry": {"skill_id": "routing"}, "routing_skill_id": "", "context_policy": {},
         }
+        self.parent = {"user_id": "actor", "meta": {"lite_background_calls": {"reply": [
+            {"id": call_id, "name": "delegate_task", "arguments": {"agent_id": "agent"}}
+            for call_id in ("call", "call-b")
+        ]}}}
 
     async def child(self, chat_id, user):
-        return deepcopy(self.child_rows.get(chat_id))
+        return deepcopy(self.parent if chat_id == "parent" else self.child_rows.get(chat_id))
 
     async def children(self, parent_id, user):
         return list(reversed(self.child_rows))
@@ -50,7 +56,8 @@ class BackgroundBindingTest(unittest.IsolatedAsyncioTestCase):
 
     async def prepare(self, request, chat_id, user=None):
         return await prepare_background_worker(self, request, {"model": "worker"},
-                                               {"chat_id": chat_id, "message_id": "initial"}, user or self.user, "worker")
+                                               {"chat_id": chat_id, "message_id": "initial"},
+                                               user or self.user, "worker", await self.child(chat_id, user))
 
     async def test_distinct_calls_bind_before_dispatch_returns_and_resume_in_new_request(self):
         a, b = self.request("a"), self.request("b")
@@ -61,6 +68,15 @@ class BackgroundBindingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed["active_agent"], "agent")
         self.assertEqual(self.child_rows["child-b"]["meta"][BINDING]["call_id"], "call-b")
         self.assertFalse(pending_assignments(a))
+
+    async def test_unbound_native_child_cannot_run_public_router(self):
+        adapter = SimpleNamespace(user=AsyncMock(return_value=self.user), child=self.child)
+        with patch.object(router_preparation, "OWUIAdapter", return_value=adapter):
+            with self.assertRaisesRegex(ValueError, "authorized Lite dispatch"):
+                await router_preparation.Filter().inlet(
+                    {"model": "router"}, self.request(), {"id": self.user.id},
+                    {"chat_id": "child-a", "message_id": "initial"},
+                )
 
     async def test_rejects_wrong_actor_copied_binding_and_revoked_agent(self):
         origin = self.request("a")
@@ -76,13 +92,23 @@ class BackgroundBindingTest(unittest.IsolatedAsyncioTestCase):
             await self.prepare(self.request(), "child-a")
 
     async def test_results_require_every_original_call_and_preserve_dispatch_order(self):
-        group = {**self.entry, "call_ids": ["call", "call-b"], "task": "forecast"}
-        first = {**group, "outcome": {"text": "first full result", "files": []}}
-        second = {**group, "call_id": "call-b", "outcome": {"text": "second full result", "files": []}}
-        self.child_rows["child-b"]["meta"][BINDING] = second
-        self.assertIsNone(await background_results(self, self.user, group))
-        self.child_rows["child-a"]["meta"][BINDING] = first
-        results = await background_results(self, self.user, group)
+        links = {call_id: {"chat_id": child_id, "delegation_id": child_id}
+                 for call_id, child_id in (("call", "child-a"), ("call-b", "child-b"))}
+        for call_id, link in links.items():
+            self.child_rows[link["chat_id"]]["meta"][BINDING] = {
+                **self.entry, **link, "call_id": call_id, "reply_id": "initial", "outcome": {"status": "completed"},
+            }
+        self.child_rows["child-b"]["chat"]["history"]["currentId"] = "later"
+        replies = {
+            ("child-a", "initial"): {"done": True, "content": "first full result"},
+            ("child-b", "initial"): {"done": True, "content": "second full result"},
+            ("child-b", "later"): {"done": True, "content": "unrelated later message"},
+        }
+        self.child_message = AsyncMock(side_effect=lambda chat_id, reply_id, user: replies.get((chat_id, reply_id)))
+        calls = self.parent["meta"]["lite_background_calls"]["reply"]
+        results = await background_results(self, self.user, self.entry, calls, links)
         self.assertEqual([item["result"] for item in results], ["first full result", "second full result"])
-        self.child_rows["child-a"]["meta"][BINDING] = {**first, "parent_message_id": "other-reply"}
-        self.assertIsNone(await background_results(self, self.user, group))
+        replies[("child-b", "initial")]["error"] = {"content": "Agent B failed"}
+        results = await background_results(self, self.user, self.entry, calls, links)
+        self.assertEqual([item["status"] for item in results], ["completed", "failed"])
+        self.assertEqual(results[1]["error"], "Agent B failed")

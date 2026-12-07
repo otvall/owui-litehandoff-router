@@ -31,9 +31,10 @@ class ParallelExecutionTest(unittest.IsolatedAsyncioTestCase):
             {"role": "tool", "tool_call_id": "old", "content": "FOREIGN_TOOL_SECRET"},
         ]}, self.metadata, self.user.id,
             {a: {"agent_id": a, "skill_id": "route-" + a} for a in ("a", "b")}, [], [], [])
-        self.state["background_model_id"] = "background"
+        self.state["preparation_filter_id"] = "preparation"
         self.adapter = Adapter()
         self.adapter.parallel_reason = AsyncMock(return_value=None)
+        self.adapter.assignment_files = AsyncMock(return_value=[])
         self.adapter.file = AsyncMock(side_effect=lambda identifier, user: {"id": identifier})
         self.tool = background_tool(self.adapter, self.request, self.user, self.metadata, self.state)["callable"]
 
@@ -102,13 +103,15 @@ class ParallelExecutionTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("FOREIGN_TOOL_SECRET", packet["content"])
         self.assertEqual(self.metadata["files"], [{"id": "input"}, {"id": "artifact"}])
         self.adapter.file.side_effect = ValueError("File unavailable")
-        with self.assertRaisesRegex(ValueError, "unavailable"):
-            await downstream_data(self.adapter, self.user, self.metadata, self.state)
+        packet = await downstream_data(self.adapter, self.user, self.metadata, self.state)
+        self.assertIn("FORECAST A", packet["content"])
+        self.assertNotIn("artifact", packet["content"])
+        self.assertEqual(self.metadata["files"], [{"id": "input"}])
 
     async def test_only_configured_router_exposes_dispatch_and_final_agent_receives_original_context(self):
         _, tools = await prepare_model(self.adapter, self.request, {}, self.user, self.metadata, self.state, "llm", {})
         self.assertEqual(tools["delegate_task"]["spec"]["parameters"]["properties"]["agent_id"]["enum"], ["a", "b"])
-        self.state.pop("background_model_id")
+        self.state["parallel"]["max_tasks"] = 0
         _, tools = await prepare_model(self.adapter, self.request, {}, self.user, self.metadata, self.state, "llm", {})
         self.assertNotIn("delegate_task", tools)
         self.assertIn("lite_delegate", tools)

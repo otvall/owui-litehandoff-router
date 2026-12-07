@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import time
 from uuid import uuid4
 
@@ -50,6 +51,11 @@ async def completion(request: Request):
         if retry_tool_only:
             (ROOT / 'tool-only-null-observed').touch()
     model = body['model']
+    for message in body.get('messages', []):
+        content = str(message.get('content', ''))
+        if message.get('role') == 'user' and content.startswith('APPROVAL_ASSIGNMENT_'):
+            with (ROOT / 'background-dispatch.jsonl').open('a') as log:
+                log.write(json.dumps({'model': model, 'task': content}) + '\n')
     if "BACKGROUND_DIRECT_CONTROL" in str(body.get("messages")):
         snapshot = {key: body.get(key) for key in ("model", "messages", "temperature", "tools")}
         with (ROOT / "background-direct.jsonl").open("a") as log:
@@ -58,7 +64,7 @@ async def completion(request: Request):
             {"index": 0, "message": {"role": "assistant", "content": "Direct agent response."},
              "finish_reason": "stop"}]}
     if model == 'pgate-router':
-        return router_reply(body)
+        return await router_reply(body)
     if model == 'pgate-c':
         return presentation_reply(body)
     assert model in {'pgate-a', 'pgate-b'}, 'Router inference is forbidden inside workers'
@@ -80,6 +86,19 @@ async def completion(request: Request):
     question = str(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
     if "BACKGROUND_PARENT_APPROVAL" in question:
         return stream_reply(model, {"role": "assistant", "content": "Background assignment finished."}, "stop")
+    if "BACKGROUND_CHILD_FOLLOWUP" in question:
+        return stream_reply(model, {"role": "assistant", "content": "Unrelated child follow-up"}, "stop")
+    if "BACKGROUND_SELECTED_IMAGE" in question:
+        assert sum(part.get('type') == 'image_url' and part['image_url']['url'].startswith('data:image/png;')
+                   for message in messages if isinstance(message.get('content'), list)
+                   for part in message['content']) == 1, messages
+        return stream_reply(model, {"role": "assistant", "content": "Selected image received."}, "stop")
+    if "BACKGROUND_PARTIAL" in question and letter == 'b':
+        import asyncio
+        from fastapi.responses import JSONResponse
+        while not (ROOT / 'background-partial-released').exists():
+            await asyncio.sleep(0.1)
+        return JSONResponse({'error': {'message': 'Agent B fixture failed'}}, status_code=400)
     if "BACKGROUND_BROWSER_STOP" in question:
         return stream_reply(model, {"role": "assistant", "content": "Background work complete."}, "stop", delay=60)
     if any(marker in question for marker in ("BACKGROUND_LATE_REPORT", "BACKGROUND_STOP_PROBE", "BACKGROUND_CAPACITY")):
@@ -120,6 +139,11 @@ async def completion(request: Request):
         ('profile_finish', {}),
     ]
     if "BACKGROUND_VISUALIZATION" in question:
+        markers = re.findall(r'INLET_FIXTURE=([0-9a-f]{32})', systems)
+        assert len(markers) == (1 if letter == 'a' else 0), systems
+        if markers:
+            with (ROOT / 'background-attempts.log').open('a') as log:
+                log.write(markers[0] + '\n')
         assert ("render_visualization" in names) == (letter == "a")
         assert ("background_probe" in names) == (letter == "a")
         assert ("run_command" in names) == (letter == "a")
@@ -155,17 +179,33 @@ def tool_reply(model, name, arguments):
         'function': {'name': name, 'arguments': json.dumps(arguments)}}]}, 'tool_calls')
 
 
-def router_reply(body):
+async def router_reply(body):
     messages = body['messages']
     assert 'PGATE_ROUTER_PROMPT' in str([m for m in messages if m['role'] == 'system'])
     assert not any(str(m.get('content', '')).startswith('Assigned task ') for m in messages)
     names = {t['function']['name']: t['function'] for t in body.get('tools', [])}
     question = str(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
+    if question == 'BACKGROUND_BROWSER_STOP':
+        if RUNS.get(question):
+            return stream_reply(body['model'], {'role': 'assistant', 'content': 'One assignment started.'}, 'stop')
+        RUNS[question] = True
+        return tool_reply(body['model'], 'delegate_task', {'agent_id': 'agent-a-pgate', 'task': question})
     if "BACKGROUND_PARENT_APPROVAL" in question:
         key = ("parent_approval", question)
         if RUNS.get(key):
             return stream_reply(body['model'], {"role": "assistant", "content": "Approval processed."}, "stop")
         RUNS[key] = True
+        if 'SEQUENTIAL' in question:
+            calls = [{
+                'index': index, 'id': 'gate_' + uuid4().hex, 'type': 'function',
+                'function': {'name': 'delegate_task', 'arguments': json.dumps({
+                    'agent_id': f'agent-{letter}-pgate', 'task': f'APPROVAL_ASSIGNMENT_{letter} {question}',
+                })},
+            } for index, letter in enumerate('ab')]
+            return stream_reply(body['model'], {'role': 'assistant', 'tool_calls': calls}, 'tool_calls')
+        if 'browser-wait' in question:
+            return tool_reply(body['model'], 'delegate_task', {'agent_id': 'agent-a-pgate',
+                                                               'task': 'BACKGROUND_APPROVAL_PROBE ' + question.split()[-1]})
         return tool_reply(body['model'], "delegate_task", {"agent_id": "agent-a-pgate", "task": question})
     if 'vanilla delay' in question:
         return stream_reply(body['model'], {'role':'assistant','content':'Vanilla done'}, 'stop', delay=60)
@@ -181,7 +221,34 @@ def router_reply(body):
         return tool_reply(body['model'], routing_read, args)
 
     if 'The background assignments have verified results.' in str(messages):
+        if 'lite_delegate' in results:
+            return stream_reply(body['model'], {'role': 'assistant', 'content': 'Background handoff was declined.'}, 'stop')
+        if 'BACKGROUND_RECOVERY' in question and not (ROOT / 'background-retry-enabled').exists():
+            from fastapi.responses import JSONResponse
+            return JSONResponse({'error': {'message': 'Injected failure before handoff acceptance'}}, status_code=503)
+        if 'BACKGROUND_BRANCH_SWITCH' in question:
+            import asyncio
+            (ROOT / 'background-branch-paused').touch()
+            while not (ROOT / 'background-branch-released').exists():
+                await asyncio.sleep(0.1)
+        if 'own answer' in question:
+            packet = parallel_packet(messages)
+            if 'BACKGROUND_SELECTED_IMAGE' in question:
+                assert [item['result'] for item in packet] == ['Selected image received.'], packet
+            else:
+                assert len(packet) == 2 and all(len(item['result']) > 3000 and item['files'] for item in packet), packet
+            return stream_reply(body['model'], {'role': 'assistant', 'content': 'Router used the full results.'}, 'stop')
         return tool_reply(body['model'], 'lite_delegate', {'agent_id': 'agent-c-pgate'})
+    if 'The final handoff was already accepted.' in str(messages):
+        return stream_reply(body['model'], {'role': 'assistant', 'content': 'Background handoff already accepted.'}, 'stop')
+    if 'The background group is incomplete.' in str(messages) and 'BACKGROUND_PARTIAL' in question:
+        packet = parallel_packet(messages)
+        if any(item['status'] == 'failed' for item in packet):
+            first, second = packet
+            assert first['status'] == 'completed' and len(first['result']) > 3000 and not first['files'], packet
+            assert 'FORECAST_A:' in first['result'] and 'Unrelated child follow-up' not in first['result'], packet
+            assert second['status'] == 'failed' and 'Agent B fixture failed' in second['error'], second
+            return stream_reply(body['model'], {'role': 'assistant', 'content': 'Router preserved partial results.'}, 'stop')
     if '[ASYNC SUBAGENT COMPLETE' in question:
         return stream_reply(body['model'], {"role": "assistant", "content": "Background report recorded."}, 'stop')
 
@@ -213,8 +280,14 @@ def router_reply(body):
         return read_route('a')
     permitted = names['delegate_task']['parameters']['properties']['agent_id']['enum']
     second = 'agent-b-pgate' if 'agent-b-pgate' in permitted else 'agent-a-pgate'
+    if 'BACKGROUND_SAME_AGENT' in question:
+        second = 'agent-a-pgate'
+    agents = ['agent-a-pgate', second] * (1 if 'BACKGROUND_TWO' in question else 2)
+    if 'BACKGROUND_SELECTED_IMAGE' in question:
+        identifier = question.split('BACKGROUND_SELECTED_IMAGE ', 1)[1].split()[0]
+        return tool_reply(body['model'], 'delegate_task', {'agent_id': agents[0], 'task': question, 'file_ids': [identifier]})
     assignments = [{'agent_id': agent, 'task': 'Forecast ' + str(i) + '. ' + question}
-                   for i, agent in enumerate(['agent-a-pgate', second] * 2)]
+                   for i, agent in enumerate(agents)]
     if "BACKGROUND_BAD_TARGET" in question:
         assignments[1]["agent_id"] = "denied-model"
     batch = [{'index': i, 'id': 'gate_' + uuid4().hex, 'type': 'function',
@@ -225,6 +298,12 @@ def router_reply(body):
     return stream_reply(body['model'], {'role': 'assistant', 'content': None, 'tool_calls': batch}, 'tool_calls')
 
 
+def parallel_packet(messages):
+    packet = next(m['content'] for m in messages if m['role'] == 'user'
+                  and str(m.get('content', '')).startswith('Confirmed parallel task results.'))
+    return json.loads(packet.split('\n', 1)[1])
+
+
 def presentation_reply(body):
     messages = body['messages']
     if 'overflow C' in str(messages):
@@ -233,10 +312,9 @@ def presentation_reply(body):
     systems = str([m for m in messages if m['role'] == 'system'])
     assert 'PGATE_C_PROMPT' in systems and 'PGATE_ROUTER_PROMPT' not in systems
     assert body['temperature'] == 0.1
-    packet = next(m['content'] for m in messages if m['role'] == 'user'
-                  and str(m.get('content', '')).startswith('Confirmed parallel task results.'))
-    values = json.loads(packet.split('\n', 1)[1])
-    assert len(values) == 4 and all(len(v['result']) > 3000 and v['files'] for v in values)
+    values = parallel_packet(messages)
+    assert len(values) == (2 if 'BACKGROUND_TWO' in str(messages) else 4)
+    assert all(len(v['result']) > 3000 and v['files'] for v in values)
     assert not {'lite_delegate', 'lite_parallel', 'profile_lookup'} & {
         c['function']['name'] for m in messages for c in m.get('tool_calls', [])}
     assert 'OWN_WORKING_A' not in str(messages) and 'OWN_WORKING_B' not in str(messages)

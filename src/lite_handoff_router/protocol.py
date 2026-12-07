@@ -127,18 +127,24 @@ async def delegate(adapter, request, user, state, agent_id):
         raise ValueError("agent_id is not in the current permitted registry; use the exact Workspace Model ID")
     await adapter.model(request, agent_id, user)
     await check_routing_skill(adapter, request, user, state["router_id"], state["registry"][agent_id])
+    if state["pending"]:
+        state["handoff_conflict"] = True
+        raise ValueError("Competing handoffs in one request are not supported")
     pending = {"__lite_delegate__": "v2", "agent_id": agent_id, "request_id": state["request_id"], "nonce": uuid4().hex,
                "router_calls": list(state.get("audit") or [])}
+    if state.get("parallel", {}).get("source_reply_id"):
+        call = next(call for call in state["audit"] if call["generation"] == state["generation"])
+        await adapter.accept_background_handoff(state, user, agent_id, call["id"])
     state["pending"].append(pending)
     state["phase"] = "pending-handoff"
-    if len(state["pending"]) != 1:
-        raise ValueError("Competing handoffs in one request are not supported")
     return json.dumps(pending, ensure_ascii=False)
 
 
 def confirmed_target(state, messages):
     if state["active_agent"]:
         return state["active_agent"]
+    if state.get("handoff_conflict"):
+        raise ValueError("Ambiguous or competing delegate exchange")
     if not state["pending"]:
         return None
     current = messages[state.get("user_boundary", last_user(messages)) + 1:]

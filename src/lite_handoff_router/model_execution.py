@@ -101,7 +101,28 @@ def injections(request, user, metadata, model, messages, events):
     }
 
 
-async def prepare_model(adapter, request, body, user, metadata, state, llm_id, events, target=None):
+async def bind_model_tools(adapter, tools, draft, state, resources, terminal_names, terminal_id, visualizations):
+    metadata = draft["metadata"]
+    for name, tool in list(tools.items()):
+        if not isinstance(tool, dict) or (tool.get("spec") or {}).get("name") != name:
+            raise ValueError("Tool schema name does not match its registry key: " + name)
+        identifier = tool.get("tool_id")
+        check = None
+        if name in terminal_names:
+            async def check(arguments):
+                await resources.terminal(terminal_id)
+        elif identifier and name not in READERS | ROUTING_TOOLS | visualizations:
+            async def check(arguments, identifier=identifier):
+                await resources.tool(identifier)
+        pinned_context = ({"__metadata__": {k: v for k, v in metadata.items() if k != "initial_output"}}
+                          if (state.get("native_context") or {}).get("records") else None)
+        if name in LITE_TOOL_LABELS and name in READERS | ROUTING_TOOLS:
+            tool = {**tool, "tool_labels": dict(LITE_TOOL_LABELS[name])}
+        tools[name] = await bind_tool_context(adapter, tool, draft["messages"], check=check, pinned=pinned_context)
+
+
+async def prepare_model(adapter, request, body, user, metadata, state, llm_id, events, target=None,
+                        *, approval_registry=False):
     identity = deepcopy({key: metadata.get(key) for key in ("chat_id", "message_id", "lite_router")})
     if target is None:
         if not llm_id or llm_id == state["router_id"]:
@@ -145,24 +166,25 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     draft.update(model=llm_id, messages=[
         deepcopy(m) for m in state["source"] if m.get("role") != "system"
     ], metadata=metadata)
-    draft = await adapter.prompt_and_params(draft, selected, user, metadata)
+    if not approval_registry:
+        draft = await adapter.prompt_and_params(draft, selected, user, metadata)
     primary_systems = []
     if not target:
         primary_systems = deepcopy([m for m in draft["messages"] if m.get("role") == "system"])
         rules = {"role": "system", "content": ROUTER_HISTORY_PROMPT}
         draft["messages"].append(rules)
         primary_systems.append(rules)
-    if state.get("worker"):
+    if state.get("worker") and not approval_registry:
         draft["messages"].append({"role": "system", "content": WORKER_PROMPT})
-    elif target:
+    elif target and not approval_registry:
         draft["messages"].append({"role": "system", "content": AGENT_HISTORY_PROMPT})
-    packet = await downstream_data(adapter, user, metadata, state) if target else None
-    if target or (state.get("context_policy") or {}).get("shared_summary_model_id"):
+    packet = await downstream_data(adapter, user, metadata, state)
+    if not approval_registry and (target or (state.get("context_policy") or {}).get("shared_summary_model_id")):
         state["shared_summary_packet"] = deepcopy(packet)
     if packet:
         draft["files"] = deepcopy(metadata["files"])
     catalog_context = []
-    if skills_enabled and (not target or skill_ids):
+    if not approval_registry and skills_enabled and (not target or skill_ids):
         catalog = await manifest(adapter, skill_ids, owner, None if target else state["registry"],
                                  chat_user=user, chat_skill_ids=chat_skill_ids)
         catalog_context = skill_catalog_messages(state, model["id"], catalog)
@@ -212,7 +234,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         tools[ROUTING_PROFILE_READER] = routing_profile_tool(adapter, request, user, metadata, state)
         tools["lite_delegate"] = delegate_tool(adapter, request, user, metadata, state)
         group = state.get("parallel") or {}
-        if state.get("background_model_id") and group.get("max_tasks"):
+        if state.get("preparation_filter_id") and group.get("max_tasks"):
             reason = (await adapter.parallel_reason(request, metadata, user) if metadata.get("chat_id")
                       else "Parallel tasks require a saved chat")
             group["unavailable_reason"] = reason
@@ -245,6 +267,14 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
                 raise ValueError("Builtin visualization Tool name conflicts with an attached Tool: " + VISUALIZATION)
             tools[VISUALIZATION] = native
             visualization_tools.add(VISUALIZATION)
+    transport_id = state.get("background_worker_model_id")
+    metadata["model_id"] = transport_id or model["id"]
+    metadata["model"] = deepcopy(request.app.state.MODELS[transport_id] if transport_id else model)
+    metadata["tools"] = tools
+    if approval_registry:
+        await bind_model_tools(adapter, tools, draft, state, resources, terminal_names, terminal_id, visualization_tools)
+        await adapter.prepare_background_tools(draft, tools, extra)
+        return draft, tools
     if (state.get("native_context") or {}).get("records"):
         state["native_context_allowed"] = await adapter.native_context_policy(
             request, metadata, state, model, user)
@@ -278,9 +308,15 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if index >= 0 and state.get("background_question") is not None:
         history[index] = {**history[index], "content": deepcopy(state["background_question"])}
         if not target:
-            systems.append({"role": "system", "content":
-                "The background assignments have verified results. Continue the original request "
-                "and use lite_delegate for the final specialist if needed. Do not start another group."})
+            group = state["parallel"]
+            if group["status"] == "completed" and not group.get("rejected_followup"):
+                instruction = ("The background assignments have verified results. Continue the original request "
+                               "and use lite_delegate for the final specialist if needed.")
+            elif group["status"] == "delivered":
+                instruction = "The final handoff was already accepted. Acknowledge the report briefly."
+            else:
+                instruction = "The background group is incomplete. Report the available outcomes and missing work."
+            systems.append({"role": "system", "content": instruction + " Do not start another group."})
     if target:
         state["agent_history_question"] = deepcopy(history[index]) if index >= 0 else None
     if index >= 0:
@@ -299,10 +335,6 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     protected = {name: (tool["callable"], deepcopy(tool["spec"]), tool.get("tool_id"), tool.get("type"))
                  for name, tool in tools.items()
                  if name in READERS | ROUTING_TOOLS | protected_native | {ROUTING_PROFILE_READER}}
-    metadata["tools"] = tools
-    transport_id = state.get("background_worker_model_id")
-    metadata["model_id"] = transport_id or model["id"]
-    metadata["model"] = deepcopy(request.app.state.MODELS[transport_id] if transport_id else model)
     native_snapshot = deepcopy(state.get("native_context"))
     native_allowed_snapshot = deepcopy(state.get("native_context_allowed"))
     native_output_snapshot = deepcopy(metadata.get("initial_output"))
@@ -386,22 +418,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     for message in draft["messages"]:
         if message.get("role") == "assistant" and message.get("tool_calls") and message.get("content") in (None, ""):
             message["content"] = None
-    for name, tool in list(tools.items()):
-        if not isinstance(tool, dict) or (tool.get("spec") or {}).get("name") != name:
-            raise ValueError("Tool schema name does not match its registry key: " + name)
-        identifier = tool.get("tool_id")
-        check = None
-        if name in terminal_names:
-            async def check(arguments, terminal_id=terminal_id):
-                await resources.terminal(terminal_id)
-        elif identifier and name not in READERS | ROUTING_TOOLS | visualization_tools:
-            async def check(arguments, identifier=identifier):
-                await resources.tool(identifier)
-        pinned_context = ({"__metadata__": {k: v for k, v in final_metadata.items() if k != "initial_output"}}
-                          if (state.get("native_context") or {}).get("records") else None)
-        if name in LITE_TOOL_LABELS and name in READERS | ROUTING_TOOLS:
-            tool = {**tool, "tool_labels": dict(LITE_TOOL_LABELS[name])}
-        tools[name] = await bind_tool_context(adapter, tool, draft["messages"], check=check, pinned=pinned_context)
+    await bind_model_tools(adapter, tools, draft, state, resources, terminal_names, terminal_id, visualization_tools)
     deferred = await adapter.prepare_background_tools(draft, tools, extra) if transport_id else set()
     draft["tools"] = [{"type": "function", "function": tool["spec"]}
                       for name, tool in tools.items() if name not in deferred]

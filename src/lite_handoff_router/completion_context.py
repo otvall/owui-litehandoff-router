@@ -147,12 +147,16 @@ class CompletionContext:
                                           action="lite_prompt_usage")
 
         async def record_outcome(status):
-            if not self.target and self.state.get("background_model_id") and self.state.get("chat_id"):
+            if original_child_reply:
+                await self.adapter.record_background_outcome(self.state, self.user, status)
+            if not self.target and self.state.get("preparation_filter_id") and self.state.get("chat_id"):
                 await self.adapter.attest_background_calls(self.user, self.state)
             await record_routing_event(self.adapter, self.state, self.user, "execution", status, self.target)
 
         usage_handler = record_usage if self.target or self.summary else None
-        trace_handler = record_outcome if self.state.get("routing_trace") is not None else None
+        original_child_reply = bool(self.state.get("background_reply_id")
+                                    and self.state["background_reply_id"] == self.state["message_id"])
+        trace_handler = record_outcome if original_child_reply or self.state.get("routing_trace") is not None else None
         if hasattr(response, "body_iterator"):
             return observe_response(response, self.state, executor, on_usage=usage_handler, on_finish=trace_handler)
         if usage_handler:

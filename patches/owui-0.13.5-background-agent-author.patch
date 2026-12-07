@@ -1,0 +1,100 @@
+--- a/src/lib/types/index.ts
++++ b/src/lib/types/index.ts
+@@ -32,11 +32,14 @@
+ };
+ 
++export type BackgroundAgent = { id: string; transportModelId: string };
++
+ /** State of the chat a component is rendered in, so a side chat doesn't read the main chat's. */
+ export type ChatContext = {
+ 	chatId: typeof import('$lib/stores').chatId;
+ 	models: typeof import('$lib/stores').models;
+ 	temporary: typeof import('$lib/stores').temporaryChat;
+ 	audioQueue: typeof import('$lib/stores').audioQueue;
++	backgroundAgent?: import('svelte/store').Readable<BackgroundAgent | null>;
+ 	submitPrompt?: (prompt: string) => void;
+ 	/** The folder the chat's file panel shows on a machine, if it shows one there. */
+ 	getCurrentDirectory?: (machineId: string | null) => string | undefined;
+--- a/src/lib/components/chat/Chat.svelte
++++ b/src/lib/components/chat/Chat.svelte
+@@ -1,7 +1,7 @@
+ <script lang="ts">
+ 	import { getMachines } from '$lib/apis/machines';
+ 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
+-	import type { AppLayoutContext, MachineContext } from '$lib/types';
++	import type { AppLayoutContext, BackgroundAgent, MachineContext } from '$lib/types';
+ 	import { setChatContext } from './context';
+ 	import {
+ 		estimateTokens,
+@@ -222,11 +222,13 @@
+ 	const selectedMachineId = tabbed ? writable(get(_selectedMachineId)) : _selectedMachineId;
+ 	const machineSkills = tabbed ? writable<any[]>([]) : _machineSkills;
+ 	const models = tabbed ? writable(get(_models)) : _models;
++	const backgroundAgent = writable<BackgroundAgent | null>(null);
+ 	setChatContext({
+ 		chatId,
+ 		models,
+ 		temporary: temporaryChat,
+ 		audioQueue,
++		backgroundAgent,
+ 		submitPrompt: (prompt) => submitHandler(prompt),
+ 		getCurrentDirectory: (machineId) => tabs?.getCurrentDirectory(machineId)
+ 	});
+@@ -579,6 +581,16 @@
+ 	$: canOpenArtifacts = !embedded || !!onOpenArtifacts;
+ 
+ 	let chat: any = null;
++	$: backgroundBinding = chat?.meta?.lite_background;
++	$: backgroundAgent.set(
++		chat?.meta?.internal === true &&
++			chat.meta.type === 'subagent' &&
++			backgroundBinding?.chat_id === chat.id &&
++			typeof backgroundBinding.agent_id === 'string' &&
++			typeof backgroundBinding.model_id === 'string'
++			? { id: backgroundBinding.agent_id, transportModelId: backgroundBinding.model_id }
++			: null
++	);
+ 	// A folder on a machine fixes it for its chats. One per chat or model is only suggested.
+ 	let machineFixed = false;
+ 	const checkFolderMachine = async (id: string | null) => {
+--- a/src/lib/components/chat/Messages/ResponseMessage.svelte
++++ b/src/lib/components/chat/Messages/ResponseMessage.svelte
+@@ -9,7 +9,7 @@
+ 
+ 	import { createEventDispatcher, onDestroy } from 'svelte';
+ 	import { onMount, tick, getContext } from 'svelte';
+-	import type { Writable } from 'svelte/store';
++	import { readable, type Writable } from 'svelte/store';
+ 	import type { i18n as i18nType, t } from 'i18next';
+ 
+ 	const i18n = getContext<Writable<i18nType>>('i18n');
+@@ -71,7 +71,7 @@
+ 	import { getOutputText, replaceOutputMessageText, type OutputItem } from './structuredOutput';
+ 	import { getChatContext } from '$lib/components/chat/context';
+ 
+-	const { audioQueue, models } = getChatContext();
++	const { audioQueue, models, backgroundAgent = readable(null) } = getChatContext();
+ 
+ 	interface MessageType {
+ 		user_id?: string;
+@@ -214,9 +214,17 @@
+ 	let showDeleteConfirm = false;
+ 
+ 	let model = null;
+-	$: localizedModelName = model
+-		? resolveLocalizedModelName(model, $i18n.language)
+-		: message.modelName || message.model;
++	$: backgroundAuthorId =
++		$backgroundAgent && $backgroundAgent.transportModelId === message.model
++			? $backgroundAgent.id
++			: null;
++	$: backgroundAuthor = backgroundAuthorId
++		? ($models ?? []).find((agent) => agent.id === backgroundAuthorId)
++		: null;
++	$: localizedModelName = backgroundAuthor
++		? resolveLocalizedModelName(backgroundAuthor, $i18n.language)
++		: (backgroundAuthorId ??
++			(model ? resolveLocalizedModelName(model, $i18n.language) : message.modelName || message.model));
+ 	$: model = ($models ?? []).find((m) => m.id === message.model);
+ 	$: selectedModel = message?.selectedModelId
+ 		? ($models ?? []).find((m) => m.id === message.selectedModelId)

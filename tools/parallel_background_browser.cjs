@@ -26,7 +26,7 @@ async function main() {
         assert.equal(await page.getByRole('option', { name: /Background execution/ }).count(), 0);
         await selector.fill('lhr-parallel');
         await page.getByText('lhr-parallel', { exact: true }).last().waitFor();
-        console.log('The service card was hidden in the ordinary selector');
+        console.log('The ordinary selector exposed the public Router card');
         await page.goto(base + '/c/' + chatId);
         const status = page.getByRole('button', { name: 'Status', exact: true });
         await status.click();
@@ -60,6 +60,16 @@ async function main() {
             assert(response.ok(), await response.text());
             return (await response.json()).chat_id;
         };
+        const waitForChild = async (parent, predicate) => {
+            for (let attempt = 0; attempt < 120; attempt++) {
+                const response = await context.request.get(base + '/api/v1/chats/' + parent + '/children', { headers });
+                assert(response.ok(), await response.text());
+                const found = (await response.json()).find(predicate);
+                if (found) return found;
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            assert.fail('The expected child state was not saved');
+        };
         const parentStop = await start('vanilla delay');
         await page.goto(base + '/c/' + parentStop);
         const [stoppedParent] = await Promise.all([
@@ -69,17 +79,19 @@ async function main() {
         assert(stoppedParent.ok());
 
         const childStop = await start('BACKGROUND_BROWSER_STOP');
+        const stopping = await waitForChild(childStop, row => row.status === 'running' && row.title.startsWith('agent-a-pgate'));
         await page.goto(base + '/c/' + childStop);
         await status.click();
+        await menu.getByText(stopping.title, { exact: true }).waitFor({ timeout: 10000 });
         const [stoppedChild] = await Promise.all([
-            page.waitForResponse(response => response.url().includes('/api/tasks/chat/')
-                && response.url().endsWith('/stop') && !response.url().includes(childStop)),
-            menu.getByText('Stop', { exact: true }).first().click(),
+            page.waitForResponse(response => response.url().endsWith('/api/tasks/chat/' + stopping.id + '/stop')),
+            menu.getByText('Stop', { exact: true }).click({ timeout: 10000 }),
         ]);
         assert(stoppedChild.ok());
+        await waitForChild(childStop, row => row.id === stopping.id && row.status === 'done');
         console.log('OWUI sent Stop for the parent generation and a separate Stop for an active child');
 
-        const awaiting = await start('BACKGROUND_PARENT_APPROVAL browser ' + randomUUID(), 'ask');
+        const awaiting = await start('BACKGROUND_PARENT_APPROVAL browser-wait ' + randomUUID(), 'ask');
         await page.goto(base + '/c/' + awaiting);
         const allow = page.getByText('Allow', { exact: true }).first();
         await allow.waitFor();
@@ -91,6 +103,20 @@ async function main() {
         ]);
         assert(approved.ok());
         console.log('The native Allow action survived a reload and resumed delegation');
+        const waiting = await waitForChild(awaiting, row => row.status === 'waiting');
+        await page.goto(base + '/c/' + awaiting);
+        await status.click();
+        const waitingChild = menu.getByText(waiting.title, { exact: true });
+        await waitingChild.waitFor({ timeout: 10000 });
+        const waitingIndicator = waitingChild.locator('xpath=..').locator('[aria-label]').first();
+        await waitingIndicator.waitFor({ timeout: 10000 });
+        assert.match(await waitingIndicator.getAttribute('aria-label'), /waiting/i);
+        await waitingChild.click();
+        await page.getByRole('tab', { name: /agent-a-pgate/ }).waitFor();
+        await page.goto(base + '/c/' + waiting.id);
+        await page.getByText('Allow', { exact: true }).first().click();
+        await page.getByText('Approval decision recorded.', { exact: true }).first().waitFor();
+        console.log('Threads exposed a waiting child and Allow resumed its original call');
     } finally {
         await browser.close();
     }

@@ -27,7 +27,7 @@ PRESENTATION_TOOL = '''class Tools:
         packet = next(m['content'] for m in __messages__ if m['role']=='user'
                       and str(m.get('content','')).startswith('Confirmed parallel task results.'))
         values = json.loads(packet.split('\\n',1)[1])
-        assert len(values)==4 and all(len(v['result'])>3000 for v in values)
+        assert len(values) in (2, 4) and all(len(v['result'])>3000 for v in values)
         assert {f['id'] for v in values for f in v['files']} <= {f.get('id') for f in __files__}
         assert 'PGATE_C_PROMPT' in str(__messages__) and 'OWN_WORKING_A' not in str(__messages__)
         document = '<!doctype html><meta charset="utf-8"><title>Forecast presentation</title>'
@@ -141,7 +141,8 @@ def install(*, agent_test_filters=True, exports_dir=None):
     print('Product exports installed; two test groups configured')
 
 
-def start(question='parallel product', user_key='user', chat_id=None, messages=None, parent_id=None, features=None):
+def start(question='parallel product', user_key='user', chat_id=None, messages=None, parent_id=None, features=None,
+          files=None):
     token = json.loads(gate.STATE.read_text())[user_key]['token']
     uid,aid=str(uuid4()),str(uuid4())
     question += ' run='+aid
@@ -153,6 +154,8 @@ def start(question='parallel product', user_key='user', chat_id=None, messages=N
         body['chat_id']=chat_id
     if features is not None:
         body['features']=features
+    if files:
+        body['user_message']['files'] = files
     result=gate.api('/api/chat/completions',body,token=token)
     run={'chat_id':result['chat_id'],'message_id':aid,'user_key':user_key}
     gate.private_json(ROOT/'last-product-run.json',run)

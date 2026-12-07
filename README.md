@@ -22,6 +22,7 @@ system с правилами и отдельный служебный `list_avai
 обычные Skills Router доступны из конфигурации, карточки модели и выбора в чате.
 
 - [Установка и настройка](docs/setup.md)
+- [Сборка образа OWUI с доработками дочерних чатов](docs/owui-background-image.md)
 - [Промпт Router, routing Skills и общие ресурсы](docs/router-configuration.md)
 - [Разработка и подготовка зависимостей](docs/development.md)
 - [Проверки совместимости](docs/compatibility.md)

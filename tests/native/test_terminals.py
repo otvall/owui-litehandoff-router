@@ -365,7 +365,6 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.app.state.MODELS[identifier]={"id":identifier,"owned_by":"openai","info":row.model_dump()}
         self.app.state.MODELS={}
         await model(router)
-        await model("service")
         await model(a,self.identifier)
         await model(b,other["id"])
         await model(c)
@@ -373,14 +372,18 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         await Skills.insert_new_skill(self.owner.id,SkillForm(id=skill_id,name=skill_id,
             files=[{"path":"SKILL.md","content":"# Terminal agent routing"}]))
         parent,message=str(uuid4()),str(uuid4())
-        await Chats.insert_new_chat(parent,self.one.id,ChatForm(chat={"title":"Terminal native parent"}))
+        assignments = [(uuid4().hex, agent) for agent in (a, b, c, a)]
+        calls = [{"id": call_id, "name": "delegate_task", "arguments": {"agent_id": agent}}
+                 for call_id, agent in assignments]
+        await Chats.insert_new_chat(parent, self.one.id, ChatForm(chat={"title": "Terminal native parent"}),
+                                    internal_meta={"lite_background_calls": {message: calls}})
         seen=[]
         async def transport(**kwargs):
             seen.append(kwargs)
             return ({"stdout":"done"},{})
-        async def worker(agent):
+        async def worker(call_id, agent):
             child,mid,ticket=str(uuid4()),str(uuid4()),uuid4().hex
-            await Chats.insert_new_chat(child,self.one.id,ChatForm(chat={"title":"Terminal child",
+            await Chats.insert_new_chat(child,self.one.id,ChatForm(chat={"title":"Terminal child", "models": [router],
                 "history":{"currentId":mid,"messages":{}}}),internal_meta={"internal":True,"type":"subagent",
                 "mode":"background","delegation_id":ticket,"parent_chat_id":parent,"parent_message_id":message})
             request=Request({"type":"http","app":self.app,"headers":[]})
@@ -388,11 +391,13 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
             request.state.chat_context={TICKET:ticket}
             pending_assignments(request)[ticket]={"user_id":self.one.id,"parent_chat_id":parent,"parent_message_id":message,
                 "router_id":router,"agent_id":agent,"registry_entry":{"skill_id":skill_id},
-                "model_id":"service","context_policy":{},"routing_skill_id":""}
+                "model_id":router,"call_id":call_id,"context_policy":{},"routing_skill_id":""}
             metadata={"chat_id":child,"message_id":mid,"terminal_id":"parent-selection"}
-            body={"model":"service","messages":[{"role":"user","content":"Own task"}]}
+            body={"model":router,"messages":[{"role":"user","content":"Own task"}]}
             try:
-                self.assertTrue(await prepare_background_worker(self.adapter,request,body,metadata,self.one,"service"))
+                saved = await self.adapter.child(child, self.one)
+                self.assertTrue(await prepare_background_worker(self.adapter, request, body, metadata,
+                                                                self.one, router, saved))
                 draft,loaded=await prepare_model(self.adapter,request,body,self.one,metadata,
                     request.scope[SCOPE_KEY],"unused",{},target=agent)
                 if agent==c:
@@ -405,7 +410,7 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
                 pending_assignments(request).pop(ticket,None)
         servers=AsyncMock(return_value=[self.data,{**self.data,"id":other["id"]}])
         with patch.object(tools,self.servers_api,servers),patch.object(tools,"execute_tool_server",side_effect=transport):
-            children=await asyncio.gather(worker(a),worker(b),worker(c),worker(a))
+            children=await asyncio.gather(*(worker(call_id, agent) for call_id, agent in assignments))
             self.assertEqual({s["headers"]["X-Session-Id"] for s in seen},{children[0],children[1],children[3]})
             self.assertEqual(len(set(children)),4)
             # Final handoff uses its own binding and the parent chat, independent of workers.

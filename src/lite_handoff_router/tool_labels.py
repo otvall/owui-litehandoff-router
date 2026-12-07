@@ -39,7 +39,7 @@ def openapi_tool_labels(data, methods):
 LITE_TOOL_LABELS = {
     "read_routing_profile": {"name": "Читаю профиль агента"},
     "lite_delegate": {"running": "Передаю задачу агенту", "completed": "Задача передана агенту"},
-    "delegate_task": {"running": "Запускаю параллельное задание", "completed": "Задание выполнено"},
+    "delegate_task": {"running": "Запускаю параллельное задание", "completed": "Задание запущено"},
     "view_skill": {"name": "Читаю скилл"},
     "read_skill_file": {"name": "Читаю файл скилла"},
     "grep_skill_files": {"name": "Ищу по файлам скилла"},
