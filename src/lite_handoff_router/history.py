@@ -127,8 +127,32 @@ def skill_is_current(messages, exchange, skill_ids):
     return object_value(call.get("function", {}).get("arguments")).get("id") in skill_ids
 
 
+def current_reasoning(state, selected, boundary, executor):
+    field = state.get("reasoning_wire_format")
+    if not field:
+        return {}
+    groups = {}
+    for exchange in selected:
+        if exchange.batch > boundary:
+            groups.setdefault(exchange.batch, []).append(exchange)
+    additions = {}
+    for batch, exchanges in groups.items():
+        first = exchanges[0]
+        if (len(exchanges) != len(state["source"][batch].get("tool_calls") or [])
+                or any(exchange.executor != executor or exchange.generation != first.generation
+                       for exchange in exchanges)):
+            continue
+        observed = (state.get("provider_reasoning") or {}).get(first.generation) or {}
+        if observed.get("executor") != executor or observed.get("model") != state.get("reasoning_wire_model"):
+            continue
+        value = observed.get("items" if field == "reasoning_items" else "text")
+        if value:
+            additions[batch] = {field: deepcopy(value)}
+    return additions
+
+
 def reconstruct(messages, selected, *, images=False, positions=None, assistant_content=None,
-                historical_turns=None, call_arguments=None):
+                historical_turns=None, call_arguments=None, reasoning=None):
     calls = {(e.batch, e.call_index) for e in selected}
     results = {e.result_index for e in selected}
     historical_turns = historical_turns or {}
@@ -160,10 +184,7 @@ def reconstruct(messages, selected, *, images=False, positions=None, assistant_c
             clean = {"role": "assistant", "content": content}
             if kept:
                 clean["tool_calls"] = kept
-                if len(kept) == len(original_calls):
-                    for key in ("reasoning_content", "thinking", "reasoning_details", "reasoning_items"):
-                        if key in message:
-                            clean[key] = deepcopy(message[key])
+                clean.update((reasoning or {}).get(i, {}))
             output.append(clean)
         elif role in {"user", "tool"}:
             if positions is not None:
@@ -249,7 +270,8 @@ def router_projection(state, tool_names, skill_ids, *, window=None, readable_pro
             continue
         selected.append(exchange)
     positions = {}
-    output = reconstruct(messages, selected, images=True, positions=positions, call_arguments=route_stubs)
+    output = reconstruct(messages, selected, images=True, positions=positions, call_arguments=route_stubs,
+                         reasoning=current_reasoning(state, selected, boundary, {"kind": "router"}))
     for source_index, value in {**overrides, **packets}.items():
         original = output[positions[source_index]]
         output[positions[source_index]] = {"role": "tool", "tool_call_id": original["tool_call_id"],
@@ -462,15 +484,62 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
     return {"agent_id": owner["agent_id"], "events": events, "reply": reply}, moved
 
 
-def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
+def tool_search_identity(tool):
+    return tool.get("tool_id"), tool.get("type")
+
+
+def current_tool_search_exchange(state, exchange, registry, boundary):
+    if exchange.batch <= boundary or not registry:
+        return False
+    observed = (state.get("tool_search_registries") or {}).get(exchange.generation) or {}
+    if observed.get("call_tool") != ("builtin:call_tool", "builtin"):
+        return False
+    messages = state["source"]
+    call = messages[exchange.batch]["tool_calls"][exchange.call_index]
+    arguments = object_value(call["function"].get("arguments"))
+    batched = set(arguments) == {"calls"}
+    operations = arguments["calls"] if batched else [arguments]
+    if not isinstance(operations, list) or not operations:
+        return False
+    names = []
+    for operation in operations:
+        if not isinstance(operation, dict) or set(operation) != {"tool_name", "params"}:
+            return False
+        name = operation["tool_name"]
+        if not isinstance(name, str) or name in {"call_tool", "search_tools"}:
+            return False
+        tool = registry.get(name)
+        if not tool or observed.get(name) != tool_search_identity(tool):
+            return False
+        try:
+            if not isinstance(json.loads(operation["params"]), dict):
+                return False
+        except (TypeError, ValueError):
+            return False
+        names.append(name)
+    if not batched:
+        return True
+    result = object_value(messages[exchange.result_index].get("content")).get("results")
+    return isinstance(result, list) and all(isinstance(item, dict) for item in result) and [
+        item.get("tool_name") for item in result
+    ] == names
+
+
+def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None, tool_registry=None):
     messages = state["source"]
     boundary = state.get("user_boundary", last_user(messages))
     exchanges = analyze(messages, current_boundary=boundary, audit=state.get("audit", []))
-    selected = [e for e in exchanges if e.executor == {"kind": "agent", "agent_id": agent_id}
-                and exchange_name(messages, e) in tool_names
-                and exchange_name(messages, e) not in {SKILL_CATALOG, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
-                and (exchange_name(messages, e) not in READERS
-                     or e.batch > boundary and skill_is_current(messages, e, skill_ids))]
+    selected = []
+    for exchange in exchanges:
+        if exchange.executor != {"kind": "agent", "agent_id": agent_id}:
+            continue
+        name = exchange_name(messages, exchange)
+        if name == "call_tool":
+            if current_tool_search_exchange(state, exchange, tool_registry, boundary):
+                selected.append(exchange)
+        elif (name in tool_names and name not in {SKILL_CATALOG, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
+              and (name not in READERS or exchange.batch > boundary and skill_is_current(messages, exchange, skill_ids))):
+            selected.append(exchange)
     selected = [e for e in selected if not native_record(
         state, messages[e.batch]["tool_calls"][e.call_index], messages[e.result_index])]
     native_seen = set()
@@ -498,7 +567,8 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
     assistant_content, historical_turns = agent_dialogue(state, agent_id, exchanges, boundary)
     output = project_native_results(reconstruct(
         messages, selected, images=image_indices, positions=positions, assistant_content=assistant_content,
-        historical_turns=historical_turns), state)
+        historical_turns=historical_turns,
+        reasoning=current_reasoning(state, selected, boundary, {"kind": "agent", "agent_id": agent_id})), state)
     if window is not None:
         window.capture(output, historical_origins(state, selected, positions, boundary))
     return output

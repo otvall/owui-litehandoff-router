@@ -39,9 +39,21 @@ async def background_probe(value: str, request: Request):
     return {"value": value, "actor": request.headers.get("X-Execution-User")}
 
 
+@app.post("/v1/embeddings")
+async def embeddings(request: Request):
+    body = await request.json()
+    inputs = body["input"] if isinstance(body["input"], list) else [body["input"]]
+    return {"object": "list", "model": body["model"],
+            "data": [{"object": "embedding", "index": index, "embedding": [1.0] + [0.0] * 1535}
+                     for index, _ in enumerate(inputs)], "usage": {"prompt_tokens": 1, "total_tokens": 1}}
+
+
 @app.post('/v1/chat/completions')
 async def completion(request: Request):
     body = await request.json()
+    if "CONTEXT_GATE" in str(body["messages"]):
+        with (ROOT / "context-provider-wire.jsonl").open("a") as log:
+            log.write(json.dumps({"model": body["model"], "messages": body["messages"]}) + "\n")
     if 'retry context' in str(body):
         assistant = [msg for msg in body.get('messages', [])
                      if msg.get('role') == 'assistant' and msg.get('tool_calls')]
@@ -66,7 +78,7 @@ async def completion(request: Request):
     if model == 'pgate-router':
         return await router_reply(body)
     if model == 'pgate-c':
-        return presentation_reply(body)
+        return await presentation_reply(body)
     assert model in {'pgate-a', 'pgate-b'}, 'Router inference is forbidden inside workers'
     letter = model[-1]
     other = 'b' if letter == 'a' else 'a'
@@ -101,7 +113,14 @@ async def completion(request: Request):
         return JSONResponse({'error': {'message': 'Agent B fixture failed'}}, status_code=400)
     if "BACKGROUND_BROWSER_STOP" in question:
         return stream_reply(model, {"role": "assistant", "content": "Background work complete."}, "stop", delay=60)
-    if any(marker in question for marker in ("BACKGROUND_LATE_REPORT", "BACKGROUND_STOP_PROBE", "BACKGROUND_CAPACITY")):
+    if "BACKGROUND_STOP_PROBE" in question:
+        import asyncio
+        with (ROOT / 'background-stop-ready.log').open('a') as log:
+            log.write(question + '\n')
+        while not (ROOT / 'background-stop-released').exists():
+            await asyncio.sleep(0.1)
+        return stream_reply(model, {"role": "assistant", "content": "Background work complete."}, "stop")
+    if any(marker in question for marker in ("BACKGROUND_LATE_REPORT", "BACKGROUND_CAPACITY")):
         return stream_reply(model, {"role": "assistant", "content": "Late report " + letter}, "stop",
                             delay=5 if letter == "a" else 4)
     if 'BACKGROUND_APPROVAL_PROBE' in question:
@@ -110,6 +129,38 @@ async def completion(request: Request):
             return stream_reply(model, {'role': 'assistant', 'content': 'Approval decision recorded.'}, 'stop')
         RUNS[key] = True
         return tool_reply(model, 'approval_probe', {'query': question})
+    if "BACKGROUND_SEARCH_FULL" in question:
+        assert {"search_tools", "call_tool"} <= names and "profile_lookup" not in names, names
+        key = ("search-full", model, question)
+        phase = RUNS.get(key, 0)
+        RUNS[key] = phase + 1
+        identifier = "search_" + letter + "_" + question.split("run=")[-1]
+        denied = "BACKGROUND_SEARCH_FULL_REVOKE" in question and letter == "a"
+        if phase == 0:
+            return tool_reply(model, "search_tools", {"query": "profile_lookup"})
+        if phase == 1:
+            assert any(m["role"] == "tool" and "profile_lookup" in str(m.get("content")) for m in messages)
+            if denied:
+                import asyncio
+                (ROOT / 'background-search-revoke-paused').touch()
+                while not (ROOT / 'background-search-revoke-released').exists():
+                    await asyncio.sleep(0.1)
+            return tool_reply(model, "call_tool", {"calls": [{"tool_name": "profile_lookup",
+                "params": json.dumps({"query": question})}]}, call_id=identifier)
+        calls = [call for message in messages for call in message.get("tool_calls") or []
+                 if call["id"] == identifier]
+        results = [message for message in messages if message.get("tool_call_id") == identifier]
+        if denied:
+            assert not calls and not results, (calls, results)
+            return stream_reply(model, {"role": "assistant", "content": "Search denied for A."}, "stop")
+        call, = calls
+        result, = results
+        assert call["function"]["name"] == "call_tool", call
+        values = json.loads(result["content"])["results"]
+        assert [value["tool_name"] for value in values] == ["profile_lookup"], values
+        assert ("LOOKUP_" + letter.upper() + "_COMPLETE") in result["content"]
+        assert ("LOOKUP_" + other.upper() + "_COMPLETE") not in result["content"]
+        return stream_reply(model, {"role": "assistant", "content": "Search completed for " + letter.upper() + "."}, "stop")
     if "BACKGROUND_SEARCH_PROBE" in question:
         assert {"search_tools", "call_tool"} <= names and "approval_probe" not in names
         key = ("search", question)
@@ -156,6 +207,20 @@ async def completion(request: Request):
                         '{type:"bar",data:{labels:["Forecast"],datasets:[{data:[42]}]}});</script>',
                 "libraries": ["chartjs"],
             }))
+    reasoning_case = "BACKGROUND_REASONING" in question
+    if reasoning_case:
+        assert "ROUTER_REASON_" not in str(messages)
+        assert f"{other.upper()}_REASON_" not in str(messages)
+        expected = [name for name, _ in steps[:phase] if name in {"profile_lookup", "profile_finish"}]
+        observed = [
+            (call["function"]["name"], message.get("reasoning"), call["id"])
+            for message in messages for call in message.get("tool_calls") or []
+            if call["function"]["name"] in {"profile_lookup", "profile_finish"}
+        ]
+        assert [item[0] for item in observed] == expected, observed
+        for name, reasoning, identifier in observed:
+            assert reasoning == f"{letter.upper()}_REASON_{name}", observed
+            assert any(m.get("tool_call_id") == identifier for m in messages), observed
     with (ROOT / 'provider-trace.jsonl').open('a') as trace:
         trace.write(json.dumps({'time': time.monotonic(), 'model': model, 'phase': phase,
                                 'temperature': body['temperature'], 'tools': sorted(names)}) + '\n')
@@ -170,13 +235,15 @@ async def completion(request: Request):
     else:
         message = {'role': 'assistant', 'content': 'FORECAST_' + letter.upper() + ': ' + ('complete data ' * 300)}
         finish = 'stop'
-    return stream_reply(model, message, finish)
+    reasoning = (f"{letter.upper()}_REASON_{name}"
+                 if reasoning_case and phase < len(steps) and name in {"profile_lookup", "profile_finish"} else None)
+    return stream_reply(model, message, finish, reasoning=reasoning)
 
 
-def tool_reply(model, name, arguments):
+def tool_reply(model, name, arguments, *, call_id=None, reasoning=None):
     return stream_reply(model, {'role': 'assistant', 'content': None, 'tool_calls': [{
-        'index': 0, 'id': 'gate_' + uuid4().hex, 'type': 'function',
-        'function': {'name': name, 'arguments': json.dumps(arguments)}}]}, 'tool_calls')
+        'index': 0, 'id': call_id or 'gate_' + uuid4().hex, 'type': 'function',
+        'function': {'name': name, 'arguments': json.dumps(arguments)}}]}, 'tool_calls', reasoning=reasoning)
 
 
 async def router_reply(body):
@@ -218,14 +285,28 @@ async def router_reply(body):
     def read_route(letter):
         args = ({'agent_id': 'agent-' + letter + '-pgate'} if routing_read == 'read_routing_profile'
                 else {'id': 'route-' + letter + '-pgate'})
-        return tool_reply(body['model'], routing_read, args)
+        return tool_reply(body['model'], routing_read, args,
+                          reasoning='ROUTER_REASON_PROFILE' if 'BACKGROUND_REASONING' in question else None)
 
     if 'The background assignments have verified results.' in str(messages):
+        if "BACKGROUND_SEARCH_FULL" in question:
+            packet = parallel_packet(messages)
+            expected_a = "Search denied for A." if "BACKGROUND_SEARCH_FULL_REVOKE" in question else "Search completed for A."
+            assert [item["result"] for item in packet] == [expected_a, "Search completed for B."], packet
+            return stream_reply(body['model'], {"role": "assistant", "content": "Search group complete."}, "stop")
         if 'lite_delegate' in results:
             return stream_reply(body['model'], {'role': 'assistant', 'content': 'Background handoff was declined.'}, 'stop')
+        if 'BACKGROUND_ARTIFACT_REVOKE' in question and not (ROOT / 'background-artifact-retry').exists():
+            from fastapi.responses import JSONResponse
+            return JSONResponse({'error': {'message': 'Injected pause before artifact delivery'}}, status_code=503)
         if 'BACKGROUND_RECOVERY' in question and not (ROOT / 'background-retry-enabled').exists():
             from fastapi.responses import JSONResponse
             return JSONResponse({'error': {'message': 'Injected failure before handoff acceptance'}}, status_code=503)
+        if 'BACKGROUND_C_TRUNCATED' in question and not (ROOT / 'background-truncation-released').exists():
+            import asyncio
+            (ROOT / 'background-truncation-paused').touch()
+            while not (ROOT / 'background-truncation-released').exists():
+                await asyncio.sleep(0.1)
         if 'BACKGROUND_BRANCH_SWITCH' in question:
             import asyncio
             (ROOT / 'background-branch-paused').touch()
@@ -241,6 +322,8 @@ async def router_reply(body):
         return tool_reply(body['model'], 'lite_delegate', {'agent_id': 'agent-c-pgate'})
     if 'The final handoff was already accepted.' in str(messages):
         return stream_reply(body['model'], {'role': 'assistant', 'content': 'Background handoff already accepted.'}, 'stop')
+    if 'The background group is incomplete.' in str(messages) and 'BACKGROUND_LATE_REPORT' in question:
+        return stream_reply(body['model'], {"role": "assistant", "content": "Late report recorded."}, "stop")
     if 'The background group is incomplete.' in str(messages) and 'BACKGROUND_PARTIAL' in question:
         packet = parallel_packet(messages)
         if any(item['status'] == 'failed' for item in packet):
@@ -256,7 +339,13 @@ async def router_reply(body):
         letter='b' if 'handoff b' in question else 'a'
         if routing_read not in results:
             return read_route(letter)
-        return tool_reply(body['model'],'lite_delegate',{'agent_id':'agent-'+letter+'-pgate'})
+        reasoning_case = 'BACKGROUND_REASONING' in question
+        if reasoning_case:
+            read_id, = [identifier for identifier, name in calls.items() if name == routing_read]
+            read = next(message for message in messages if any(c['id'] == read_id for c in message.get('tool_calls') or []))
+            assert read.get('reasoning') == 'ROUTER_REASON_PROFILE', read
+        return tool_reply(body['model'], 'lite_delegate', {'agent_id':'agent-'+letter+'-pgate'},
+                          reasoning='ROUTER_REASON_HANDOFF' if reasoning_case else None)
     if "BACKGROUND_REPEAT" in question and list(calls.values()).count("delegate_task") > 4:
         return stream_reply(body['model'], {"role": "assistant", "content": "Repeated delegation refused."}, "stop")
     completed = []
@@ -304,13 +393,22 @@ def parallel_packet(messages):
     return json.loads(packet.split('\n', 1)[1])
 
 
-def presentation_reply(body):
+async def presentation_reply(body):
     messages = body['messages']
     if 'overflow C' in str(messages):
         from fastapi.responses import JSONResponse
         return JSONResponse({'error':{'message':'Presentation context length exceeded'}},status_code=400)
     systems = str([m for m in messages if m['role'] == 'system'])
     assert 'PGATE_C_PROMPT' in systems and 'PGATE_ROUTER_PROMPT' not in systems
+    question = str(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
+    with (ROOT / 'presentation-requests.log').open('a') as log:
+        log.write(question + '\n')
+    if match := re.search(r'BACKGROUND_C_GUARD_(STOP|BRANCH|REVOKE)', question):
+        import asyncio
+        scenario = match[1].lower()
+        (ROOT / ('background-c-' + scenario + '-paused')).touch()
+        while not (ROOT / ('background-c-' + scenario + '-released')).exists():
+            await asyncio.sleep(0.1)
     assert body['temperature'] == 0.1
     values = parallel_packet(messages)
     assert len(values) == (2 if 'BACKGROUND_TWO' in str(messages) else 4)
@@ -318,11 +416,30 @@ def presentation_reply(body):
     assert not {'lite_delegate', 'lite_parallel', 'profile_lookup'} & {
         c['function']['name'] for m in messages for c in m.get('tool_calls', [])}
     assert 'OWN_WORKING_A' not in str(messages) and 'OWN_WORKING_B' not in str(messages)
+    if 'BACKGROUND_C_PROVIDER_RETRY' in str(messages) and not (ROOT / 'background-c-provider-ready').exists():
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'error': {'message': 'Injected first C request failure'}}, status_code=503)
     presentation_calls = {call['id'] for message in messages for call in message.get('tool_calls') or []
                           if call['function']['name'] == 'make_presentation'}
     presentation_result = next((message for message in messages if message.get('tool_call_id') in presentation_calls), None)
+    reasoning_case = 'BACKGROUND_REASONING' in question
+    if reasoning_case:
+        assert not any(marker in str(messages) for marker in ('ROUTER_REASON_', 'A_REASON_', 'B_REASON_'))
     if presentation_result is None:
-        return tool_reply(body['model'], 'make_presentation', {})
+        return tool_reply(body['model'], 'make_presentation', {},
+                          reasoning='C_REASON_PRESENTATION' if reasoning_case else None)
+    if reasoning_case:
+        assistant = next(message for message in messages if any(
+            call['id'] == presentation_result['tool_call_id'] for call in message.get('tool_calls') or []))
+        assert assistant.get('reasoning') == 'C_REASON_PRESENTATION' and assistant['content'] is None, assistant
+    if 'BACKGROUND_C_ACTION_CONFIRMED' in question:
+        marker = ROOT / 'background-c-action-confirmed.json'
+        evidence = {"call_id": presentation_result["tool_call_id"], "content": presentation_result["content"]}
+        if not marker.exists():
+            marker.write_text(json.dumps(evidence))
+            from fastapi.responses import JSONResponse
+            return JSONResponse({'error': {'message': 'Injected failure after C Tool completion'}}, status_code=503)
+        assert json.loads(marker.read_text()) == evidence, evidence
     if 'retry context' in str(messages):
         content = presentation_result.get('content') or ''
         if len(content) > 10000:
@@ -334,7 +451,7 @@ def presentation_reply(body):
     return stream_reply(body['model'], {'role': 'assistant', 'content': 'Presentation ready from both complete forecasts.'}, 'stop')
 
 
-def stream_reply(model, message, finish, delay=0):
+def stream_reply(model, message, finish, delay=0, *, reasoning=None):
     base = {'id': 'gate-' + uuid4().hex, 'object': 'chat.completion.chunk',
             'model': model, 'created': int(time.time())}
 
@@ -342,7 +459,20 @@ def stream_reply(model, message, finish, delay=0):
         if delay:
             import asyncio
             await asyncio.sleep(delay)
-        for delta, reason in ((message, None), ({}, finish)):
+        deltas = [message]
+        if reasoning:
+            call, = message['tool_calls']
+            function = call['function']
+            arguments = function['arguments']
+            midpoint = len(arguments) // 2
+            split = len(reasoning) // 2
+            deltas = [
+                {**message, 'reasoning_content': reasoning[:split], 'tool_calls': [
+                    {**call, 'function': {**function, 'arguments': arguments[:midpoint]}}]},
+                {'reasoning_content': reasoning[split:], 'tool_calls': [
+                    {'index': call['index'], 'function': {'arguments': arguments[midpoint:]}}]},
+            ]
+        for delta, reason in [*((delta, None) for delta in deltas), ({}, finish)]:
             yield 'data: ' + json.dumps({**base, 'choices': [
                 {'index': 0, 'delta': delta, 'finish_reason': reason}
             ]}) + '\n\n'

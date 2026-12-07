@@ -50,7 +50,7 @@ python3 tools/build_functions.py --destination /tmp/lhr-exports
 `build(destination=None)`. Выбора версии, `ReleaseProfile` и legacy exports нет.
 Unit export checks проверяют воспроизводимость, совпадение `dist/` с исходниками,
 отсутствие конфликтующих inlined symbols и холодный импорт без checkout.
-Native export checks загружают собранные файлы с API OWUI 0.13.5 и 0.13.3.
+Native export checks загружают собранные файлы с API штатного OWUI 0.13.5.
 Установка и rollback описаны в [setup.md](setup.md).
 
 ## Комплект автора routing Skills

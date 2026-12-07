@@ -5,11 +5,12 @@ from copy import deepcopy
 import hashlib
 import json
 import logging
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 from .binding import bind_tool_context
-from .background import BINDING, CALLS, CHILDREN, READY, REJECTED, background_results, native_child
+from .background import background_results, native_child
+from .background_storage import BackgroundStorage, CALLS, CHILDREN, READY, REJECTED
 from .context_policy import summary_model_id
 from .capabilities import MCP_CLOSE_TIMEOUT, bounded_tool_name
 from .native_context import scoped_knowledge_result
@@ -59,7 +60,7 @@ def saved_handoff_statuses(branch, convert):
     return statuses
 
 
-class OWUIAdapter:
+class OWUIAdapter(BackgroundStorage):
     async def chat_skill_ids(self, body):
         from open_webui.utils.skills import extract_skill_ids_from_messages
 
@@ -739,34 +740,36 @@ class OWUIAdapter:
             draft["messages"], (await get_tool_permissions_auto_config())["prompt"] if auto_review else None)
         return deferred
 
-    async def bind_background_child(self, chat_id, user, entry):
+    def background_secret(self):
+        from open_webui.env import WEBUI_SECRET_KEY
+
+        return WEBUI_SECRET_KEY
+
+    def background_transaction(self, chat_id):
         from open_webui.models.chats import Chats
 
-        async with Chats._chat_transaction(chat_id) as (_, row):
-            meta = (row.meta or {}) if row is not None else {}
-            if (row is None or row.user_id != user.id or BINDING in meta
-                    or meta.get("delegation_id") != entry["delegation_id"]):
-                raise ValueError("The background chat cannot be claimed")
-            row.meta = {**meta, BINDING: deepcopy(entry)}
+        return Chats._chat_transaction(chat_id)
 
-    async def attest_background_calls(self, user, state):
-        from open_webui.models.chats import Chats
+    async def background_messages(self, chat_id, *, db=None):
+        from open_webui.models.chat_messages import ChatMessages
 
-        calls = [call for call in state["audit"] if call["generation"] == state["generation"]]
-        if not any(call["name"] == "delegate_task" for call in calls):
-            return
-        async with Chats._chat_transaction(state["chat_id"]) as (_, row):
-            if row is None or row.user_id != user.id:
-                raise ValueError("Background parent chat is unavailable")
-            meta = row.meta or {}
-            records = meta.get(CALLS) or {}
-            message_id = state["message_id"]
-            if message_id not in records:
-                row.meta = {**meta, CALLS: {**records, message_id: calls}}
-            elif {call["id"] for call in records[message_id]} != {call["id"] for call in calls}:
-                # The provider attempted another group, even if OWUI rejects it before its callable.
-                blocked = meta.get(REJECTED) or {}
-                row.meta = {**meta, REJECTED: {**blocked, message_id: True}}
+        return await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}
+
+    async def background_message(self, chat_id, message_id, *, db):
+        from open_webui.models.chat_messages import ChatMessages
+
+        messages = await ChatMessages.get_messages_map_by_message_ids(chat_id, [message_id], db=db)
+        return messages.get(message_id)
+
+    async def background_task_ids(self, request, chat_id):
+        from open_webui.tasks import list_task_ids_by_item_id
+
+        return await list_task_ids_by_item_id(request.app.state.redis, chat_id)
+
+    def background_branch(self, messages, message_id):
+        from open_webui.utils.misc import get_message_list
+
+        return get_message_list(messages, message_id)
 
     async def background_approval_calls(self, state, user):
         from open_webui.utils.tool_approval import pending_tool_calls
@@ -774,7 +777,8 @@ class OWUIAdapter:
         parent = await self.child(state["chat_id"], user)
         if not parent or parent["user_id"] != user.id:
             raise ValueError("Background approval requires the owned parent chat")
-        calls = ((parent.get("meta") or {}).get(CALLS) or {}).get(state["message_id"]) or []
+        calls = self.background_record(parent.get("meta") or {}, CALLS, user.id,
+                                       state["chat_id"], state["message_id"]) or []
         message = await self.child_message(state["chat_id"], state["message_id"], user)
         pending = pending_tool_calls((message or {}).get("output") or [])
         approved = [item for item in pending if item.get("approved") is True]
@@ -796,135 +800,75 @@ class OWUIAdapter:
                                    __request__=request, __user__=user.model_dump(), __metadata__=metadata,
                                    __chat_id__=state["chat_id"], __message_id__=state["message_id"])
 
-    async def record_background_child(self, state, user, call_id, receipt):
-        from open_webui.models.chats import Chats
-
-        reply_id = state["message_id"]
-        link = {"chat_id": receipt["subagent_chat_id"], "delegation_id": receipt["delegation_id"]}
-        async with Chats._chat_transaction(state["chat_id"]) as (_, row):
-            meta = (row.meta or {}) if row is not None else {}
-            records = meta.get(CHILDREN) or {}
-            children = records.get(reply_id) or {}
-            if row is None or row.user_id != user.id or (call_id in children and children[call_id] != link):
-                raise ValueError("The background assignment cannot be linked to this chat")
-            row.meta = {**meta, CHILDREN: {**records, reply_id: {**children, call_id: link}}}
-
-    async def record_background_outcome(self, state, user, status):
-        from open_webui.models.chats import Chats
-
-        async with Chats._chat_transaction(state["chat_id"]) as (_, row):
-            meta = (row.meta or {}) if row is not None else {}
-            binding = meta.get(BINDING) or {}
-            if row is not None and row.user_id == user.id and binding.get("reply_id") == state["message_id"]:
-                outcome = {"status": "completed"} if status == "completed" else None
-                row.meta = {**meta, BINDING: {**binding, "outcome": outcome}}
-
-    async def background_report(self, user, state, message, incoming, *, replay=None):
+    async def background_report(self, user, state, message, *, replay=None):
         from open_webui.models.chats import Chats
         from open_webui.utils.misc import get_message_list
 
-        delegation_ids = incoming.get("delegation_ids") or [incoming.get("delegation_id")]
-        child_ids = incoming.get("subagent_chat_ids") or [incoming.get("subagent_chat_id")]
         chat_id = state["chat_id"]
-        parent = await self.child(chat_id, user)
-        if not parent or parent["user_id"] != user.id:
+        parent = await Chats.get_chat_metadata_by_id(chat_id)
+        if (parent is None or parent.user_id != user.id
+                or not await Chats.has_chat_access(chat_id, user, chat=parent)):
             return None
-        meta = parent.get("meta") or {}
+        meta = parent.meta or {}
         messages = await Chats.get_messages_map_by_chat_id(chat_id) or {}
         report_id = (messages.get(state["message_id"]) or {}).get("parentId")
         report = messages.get(report_id) or {}
+        report_meta = report.get("meta") or {}
+        if report.get("role") != "user" or not native_child(report_meta):
+            return None
         if replay:
             previous = messages.get(replay) or {}
             if previous.get("role") != "assistant" or previous.get("parentId") != report_id:
                 return None
-        elif report_id != message.get("id") or not native_child(report.get("meta") or {}):
+        elif report_id != message.get("id"):
             return None
+        delegation_ids = report_meta.get("delegation_ids") or [report_meta.get("delegation_id")]
+        child_ids = report_meta.get("subagent_chat_ids") or [report_meta.get("subagent_chat_id")]
+        if (len(child_ids) != len(delegation_ids)
+                or not all(isinstance(value, str) and value for value in [*child_ids, *delegation_ids])):
+            return None
+        reported = set(zip(child_ids, delegation_ids))
         branch = get_message_list(messages, report.get("parentId"))
-        user_index = next((i for i in reversed(range(len(branch))) if branch[i].get("role") == "user"
-                           and not (branch[i].get("meta") or {}).get("internal")), None)
-        if user_index is None:
-            return None
-        for reply in reversed(branch[user_index + 1:]):
+        question = None
+        groups = []
+        for reply in branch:
+            if reply.get("role") == "user" and not (reply.get("meta") or {}).get("internal"):
+                question = reply
+            elif question and reply.get("role") == "assistant" and reply.get("model") == state["router_id"]:
+                groups.append((reply, question))
+        for reply, original in reversed(groups):
             reply_id = reply["id"]
-            calls = (meta.get(CALLS) or {}).get(reply_id) or []
-            if not calls or reply.get("role") != "assistant" or reply.get("model") != state["router_id"]:
+            calls = self.background_record(meta, CALLS, user.id, chat_id, reply_id) or []
+            if not calls:
                 continue
-            ready = (meta.get(READY) or {}).get(reply_id) or {}
+            ready = self.background_record(meta, READY, user.id, chat_id, reply_id) or {}
             if replay and report_id not in ready.get("reports", []):
                 continue
-            children = dict((meta.get(CHILDREN) or {}).get(reply_id) or {})
+            children = dict(self.background_record(meta, CHILDREN, user.id, chat_id, reply_id) or {})
             if len(children) < len(calls):
                 # Previously dispatched chats already have the reverse link on the saved child.
                 for child_id in await self.children(chat_id, user):
                     child = await self.child(child_id, user)
-                    entry = ((child or {}).get("meta") or {}).get(BINDING) or {}
+                    entry = self.background_binding((child or {}).get("meta") or {}, user.id, child_id) or {}
                     if entry.get("parent_message_id") == reply_id and entry.get("router_id") == state["router_id"]:
                         children.setdefault(entry["call_id"], {"chat_id": child_id, "delegation_id": entry["delegation_id"]})
-            if not replay and not any(link["chat_id"] in child_ids and link["delegation_id"] in delegation_ids
-                                      for link in children.values()):
+            linked = {(link["chat_id"], link["delegation_id"]) for link in children.values()}
+            if not replay and not reported <= linked:
                 continue
             binding = {"user_id": user.id, "parent_chat_id": chat_id, "parent_message_id": reply_id,
                        "router_id": state["router_id"]}
             results = await background_results(self, user, binding, calls, children)
-            rejected = (meta.get(REJECTED) or {}).get(reply_id)
-            if not replay and not rejected and all(result["status"] == "completed" for result in results):
+            rejected = self.background_record(meta, REJECTED, user.id, chat_id, reply_id)
+            if not replay:
                 ready = await self.record_background_report(chat_id, user, reply_id, report_id)
-            return reply_id, branch[user_index]["content"], results, ready, rejected
+            stale = original is not question
+            return reply_id, report_id, original["content"], results, ready, bool(rejected), stale
         return None
-
-    async def record_background_report(self, chat_id, user, reply_id, report_id):
-        from open_webui.models.chats import Chats
-
-        async with Chats._chat_transaction(chat_id) as (_, row):
-            if row is None or row.user_id != user.id:
-                raise ValueError("The background parent chat is unavailable")
-            meta = row.meta or {}
-            ready = meta.get(READY) or {}
-            record = ready.get(reply_id) or {}
-            reports = record.get("reports") or []
-            if report_id not in reports:
-                record = {**record, "reports": [*reports, report_id]}
-                row.meta = {**meta, READY: {**ready, reply_id: record}}
-            return record
-
-    async def accept_background_handoff(self, state, user, agent_id, call_id):
-        from open_webui.models.chat_messages import ChatMessages
-        from open_webui.models.chats import Chats
-        from open_webui.utils.misc import get_message_list
-
-        chat_id, continuation_id = state["chat_id"], state["message_id"]
-        reply_id = state["parallel"]["source_reply_id"]
-        async with Chats._chat_transaction(chat_id) as (db, row):
-            if row is None or row.user_id != user.id:
-                raise ValueError("The background parent chat is unavailable")
-            meta = row.meta or {}
-            ready = meta.get(READY) or {}
-            record = ready.get(reply_id) or {}
-            if record.get("accepted") or record.get("consumed"):
-                raise ValueError("The final handoff was already accepted")
-            if (meta.get(REJECTED) or {}).get(reply_id):
-                raise ValueError("An additional assignment was rejected")
-            messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}
-            continuation = messages.get(continuation_id) or {}
-            if continuation.get("parentId") not in record.get("reports", []):
-                raise ValueError("The background handoff has no verified delivery report")
-            branch = get_message_list(messages, row.current_message_id)
-            suffix = []
-            for index, message in enumerate(branch):
-                if message["id"] == reply_id:
-                    suffix = branch[index + 1:]
-                    break
-            if (not any(message["id"] == continuation_id for message in suffix)
-                    or any(message.get("role") == "user" and not (message.get("meta") or {}).get("internal")
-                           for message in suffix)):
-                raise ValueError("The original background group is outside the active branch")
-            accepted = {"agent_id": agent_id, "call_id": call_id, "message_id": continuation_id}
-            row.meta = {**meta, READY: {**ready, reply_id: {**record, "accepted": accepted}}}
 
     async def child_message(self, child_id, message_id, user):
         from open_webui.models.chats import Chats
 
-        if not await Chats.get_accessible_chat_by_id(child_id, user):
+        if not await Chats.has_chat_access(child_id, user):
             return None
         return await Chats.get_message_by_id_and_message_id(child_id, message_id)
 
@@ -1093,6 +1037,21 @@ class OWUIAdapter:
         async with asyncio.timeout(45):
             response = await self.complete(isolated, body, user, bypass_system_prompt=False)
             return await summary_response_text(response, convert_responses=convert_responses_result)
+
+    async def reasoning_format(self, request, model_id):
+        from open_webui.routers.openai import get_openai_connection
+        from open_webui.utils.middleware import get_reasoning_format
+
+        model = request.app.state.MODELS.get(model_id) or {}
+        if model.get("owned_by") == "openai" and isinstance(model.get("urlIdx"), int):
+            url, _, connection = await get_openai_connection(model["urlIdx"])
+            if connection.get("api_type") == "responses":
+                return "reasoning_items"
+            if urlsplit(url).hostname == "api.z.ai" or connection.get("provider") == "zai":
+                return "reasoning_content"
+            if connection.get("provider"):
+                model = {**model, "provider": connection["provider"]}
+        return get_reasoning_format(model)
 
     async def complete(self, request, body, user, *, bypass_system_prompt=True):
         from fastapi import HTTPException

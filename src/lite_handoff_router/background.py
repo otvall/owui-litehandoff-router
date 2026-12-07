@@ -4,16 +4,12 @@ from copy import deepcopy
 import json
 from uuid import uuid4
 
+from .background_storage import BINDING, CALLS
 from .resources import check_routing_skill
 from .runtime import begin
 
 
 TICKET = "lite_background_ticket"
-BINDING = "lite_background"
-READY = "lite_background_ready"
-CALLS = "lite_background_calls"
-CHILDREN = "lite_background_children"
-REJECTED = "lite_background_rejected"
 
 
 def pending_assignments(request):
@@ -74,14 +70,18 @@ async def prepare_background_worker(adapter, request, body, metadata, user, mode
     if not child or child["user_id"] != user.id:
         raise ValueError("The background model requires an authorized Lite sub-agent chat")
     meta = child.get("meta") or {}
-    entry = meta.get(BINDING)
-    if entry is None:
+    first_request = BINDING not in meta
+    if first_request:
         context = getattr(request.state, "chat_context", None) or {}
         ticket = context.get(TICKET)
         pending = pending_assignments(request)
         entry = pending.get(ticket) if isinstance(ticket, str) else None
         if not getattr(request.state, "internal", False) or not entry:
             raise ValueError("The background model requires an authorized Lite dispatch")
+    else:
+        entry = adapter.background_binding(meta, user.id, chat_id)
+        if entry is None:
+            raise ValueError("The Lite dispatch has no verified binding for this chat")
     if (not native_child(meta) or meta.get("mode") != "background" or not meta.get("delegation_id")
             or entry.get("user_id") != user.id or entry.get("model_id") != model_id
             or model_id not in (child.get("chat", {}).get("models") or [])
@@ -90,12 +90,12 @@ async def prepare_background_worker(adapter, request, body, metadata, user, mode
             or entry.get("parent_message_id") != meta.get("parent_message_id")):
         raise ValueError("Invalid Lite sub-agent binding")
     parent = await adapter.child(entry["parent_chat_id"], user)
-    calls = (((parent or {}).get("meta") or {}).get(CALLS) or {}).get(entry["parent_message_id"], [])
+    calls = adapter.background_record((parent or {}).get("meta") or {}, CALLS, user.id,
+                                      entry["parent_chat_id"], entry["parent_message_id"]) or []
     if (not parent or parent["user_id"] != user.id or not any(
             call["id"] == entry["call_id"] and call["name"] == "delegate_task"
             and (call.get("arguments") or {}).get("agent_id") == entry["agent_id"] for call in calls)):
         raise ValueError("Invalid Lite sub-agent parent assignment")
-    first_request = BINDING not in meta
     if first_request:
         if pending.pop(ticket, None) is not entry:
             raise ValueError("Lite sub-agent dispatch is already claimed")
@@ -121,17 +121,7 @@ async def prepare_background_worker(adapter, request, body, metadata, user, mode
     return state
 
 
-def saved_result_text(reply):
-    text = reply.get("content") or ""
-    if isinstance(text, list):
-        text = "".join(part.get("text", "") for part in text if part.get("type") == "text")
-    return text or "".join(
-        part.get("text", "") for item in reply.get("output") or [] if item.get("type") == "message"
-        for part in item.get("content") or [] if part.get("type") == "output_text"
-    )
-
-
-def child_outcome(reply, evidence):
+def child_outcome(reply):
     error = reply.get("error")
     if isinstance(error, dict):
         error = error.get("content") or error.get("detail") or error.get("message") or "The agent failed."
@@ -142,8 +132,6 @@ def child_outcome(reply, evidence):
     if reply.get("done") is not True:
         waiting = any(item.get("status") in {"pending", "requires_approval"} for item in output)
         return ("waiting" if waiting else "running"), None
-    if evidence:
-        return evidence.get("status", "completed"), evidence.get("error")
     return "failed", "The original reply ended without a verified completed response."
 
 
@@ -173,7 +161,7 @@ async def background_results(adapter, user, binding, calls, children):
         if not child or child.get("user_id") != user.id:
             continue
         meta = child.get("meta") or {}
-        entry = meta.get(BINDING) or {}
+        entry = adapter.background_binding(meta, user.id, child_id) or {}
         if (not native_child(meta) or meta.get("parent_chat_id") != parent_id
                 or meta.get("parent_message_id") != reply_id or meta.get("delegation_id") != link.get("delegation_id")):
             continue
@@ -184,12 +172,16 @@ async def background_results(adapter, user, binding, calls, children):
                 or not entry.get("reply_id")):
             result.update(status="failed", error="The child chat has no verified assignment binding.")
             continue
+        outcome = entry.get("outcome") or {}
+        if outcome.get("status") == "completed" and isinstance(outcome.get("result"), str):
+            result.update(status="completed", result=outcome["result"], files=deepcopy(outcome["files"]))
+            continue
         reply = await adapter.child_message(child_id, entry["reply_id"], user)
         if not reply:
             result.update(status="failed", error="The original child reply is unavailable.")
             continue
-        status, error = child_outcome(reply, entry.get("outcome"))
-        result.update(status=status, result=saved_result_text(reply), files=deepcopy(reply.get("files") or []))
+        status, error = child_outcome(reply)
+        result["status"] = status
         if error:
             result["error"] = error
     return results

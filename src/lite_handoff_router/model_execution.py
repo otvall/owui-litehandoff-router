@@ -107,18 +107,38 @@ async def bind_model_tools(adapter, tools, draft, state, resources, terminal_nam
         if not isinstance(tool, dict) or (tool.get("spec") or {}).get("name") != name:
             raise ValueError("Tool schema name does not match its registry key: " + name)
         identifier = tool.get("tool_id")
-        check = None
-        if name in terminal_names:
-            async def check(arguments):
+        terminal = name in terminal_names
+        scoped = identifier and name not in READERS | ROUTING_TOOLS | visualizations
+        background = state.get("background_attempt")
+
+        async def check(arguments, terminal=terminal, scoped=scoped, identifier=identifier):
+            if terminal:
                 await resources.terminal(terminal_id)
-        elif identifier and name not in READERS | ROUTING_TOOLS | visualizations:
-            async def check(arguments, identifier=identifier):
+            elif scoped:
                 await resources.tool(identifier)
+            if background:
+                actor = await adapter.user(resources.user.id)
+                target = state["background_handoff"]["agent_id"]
+                await adapter.model(resources.request, target, actor)
+                await check_routing_skill(adapter, resources.request, actor, state["router_id"], state["registry"][target])
+
+        operation = {"name": name, "tool_id": identifier, "type": tool.get("type")}
+        properties = (tool["spec"].get("parameters") or {}).get("properties") or {}
+
+        async def execute(arguments, run, operation=operation, properties=properties):
+            actor = await adapter.user(resources.user.id)
+            cache = await adapter.begin_background_action(
+                resources.request, state, actor, operation,
+                {key: value for key, value in arguments.items() if key in properties}, properties)
+            return cache.get("content") if cache is not None else await run()
+
         pinned_context = ({"__metadata__": {k: v for k, v in metadata.items() if k != "initial_output"}}
                           if (state.get("native_context") or {}).get("records") else None)
         if name in LITE_TOOL_LABELS and name in READERS | ROUTING_TOOLS:
             tool = {**tool, "tool_labels": dict(LITE_TOOL_LABELS[name])}
-        tools[name] = await bind_tool_context(adapter, tool, draft["messages"], check=check, pinned=pinned_context)
+        tools[name] = await bind_tool_context(
+            adapter, tool, draft["messages"], check=check if terminal or scoped or background else None,
+            pinned=pinned_context, execute=execute if background else None)
 
 
 async def prepare_model(adapter, request, body, user, metadata, state, llm_id, events, target=None,
@@ -178,7 +198,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         draft["messages"].append({"role": "system", "content": WORKER_PROMPT})
     elif target and not approval_registry:
         draft["messages"].append({"role": "system", "content": AGENT_HISTORY_PROMPT})
-    packet = await downstream_data(adapter, user, metadata, state)
+    packet = await downstream_data(adapter, user, metadata, state, target=target)
     if not approval_registry and (target or (state.get("context_policy") or {}).get("shared_summary_model_id")):
         state["shared_summary_packet"] = deepcopy(packet)
     if packet:
@@ -280,11 +300,22 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             request, metadata, state, model, user)
     limit = (state.get("context_policy") or {}).get("tool_result_history_limit")
     window = ToolResultWindow(limit) if limit is not None else None
+    inference_id = (inference.get("info") or {}).get("base_model_id") or llm_id
+    state["reasoning_wire_model"] = inference_id
+    state["reasoning_wire_format"] = (
+        await adapter.reasoning_format(request, inference_id)
+        if state.get("provider_reasoning") else None
+    )
     if target:
+        for action in state.get("background_recovered_actions") or []:
+            operation = action["operation"]
+            tool = tools.get(operation["name"])
+            if not tool or (tool.get("tool_id"), tool.get("type")) != (operation["tool_id"], operation["type"]):
+                raise ValueError("A confirmed background Tool is no longer available on the selected model.")
         history_tools = set(tools)
         if state.get("background_worker_model_id") and metadata.get("deferred_tools"):
             history_tools.add("search_tools")
-        history = agent_projection(state, target, history_tools, skill_ids, window=window)
+        history = agent_projection(state, target, history_tools, skill_ids, window=window, tool_registry=tools)
     else:
         if state.get("historical_handoff_statuses") is None and hasattr(adapter, "historical_handoff_statuses"):
             state["historical_handoff_statuses"] = await adapter.historical_handoff_statuses(

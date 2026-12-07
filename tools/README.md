@@ -451,12 +451,22 @@ pin in `requirements-native.txt` reproduces the tested environment only.
 
 ## Native context HTTP gate
 
-Исторический сценарий нативной памяти для синхронного транспорта запускается
-через `LHR_LEGACY_CONTEXT_GATE=1 LHR_LEGACY_DIST=<каталог-старых-экспортов> sh tools/run_owui_parallel_gate.sh`.
-Маршрут через настоящий LiteLLM Proxy запускается командой
-`LHR_LITELLM_IMAGE=<локальный-образ-или-digest> sh tools/run_owui_litellm_gate.sh`.
-Контейнеры разделяют сеть без внешнего доступа и используют локальный
-синтетический провайдер.
+Текущая пара Functions в режиме **Full** проверяется через локальный LiteLLM Proxy:
+
+```sh
+LHR_LITELLM_IMAGE=<локальный-образ-или-digest> sh tools/run_owui_litellm_gate.sh
+```
+
+Предварительно загрузите `pgvector/pgvector:0.8.7-pg17` или задайте
+`LHR_PGVECTOR_IMAGE` с другим локальным образом совместимой версии.
+Изолированные контейнеры используют локального провайдера и штатное
+хранилище памяти OWUI через pgvector. Сценарий сверяет реальные запросы
+провайдера и полный результат в истории. Маршрут LiteLLM использует
+[pass-through](https://docs.litellm.ai/docs/proxy/pass_through), чтобы сохранить
+явное поле `content: null` в запросе к провайдеру.
+
+Для старых экспортов синхронного транспорта используйте отдельную команду
+`LHR_LEGACY_CONTEXT_GATE=1 LHR_LEGACY_DIST=<каталог-старых-экспортов> sh tools/run_owui_parallel_gate.sh`.
 
 ### Историческая проверка на 0.13.3
 
@@ -481,36 +491,53 @@ export only sanitized evidence. It is not a real LLM or embeddings evaluation.
 Старый `parallel_gate_pipe.py` — исторический самостоятельный batch-эксперимент,
 он не проверяет текущий product-контракт и не должен использоваться как его приёмка.
 
-## Isolated native release matrix
+## Релизная проверка Open WebUI 0.13.5
 
-Run `sh tools/run_native_matrix.sh` from the checkout. Docker uses the official
-0.13.3 and 0.13.5 slim images by digest, including their bundled dependencies.
-Preload these images on the connected machine for an offline run. Each test
-container has networking disabled and uses a fresh SQLite database and a
-temporary copy of the checkout so the suite can rebuild exports. The runner
-prints and checks the installed release before running each full suite. The
-command returns a failure if either suite fails.
+Загрузите официальный образ по digest и соберите согласованную пару Functions.
 
-## Штатные фоновые сабагенты и подтверждения
+```sh
+docker pull ghcr.io/open-webui/open-webui@sha256:f5c36d2d6c39fa6dac100ef6907d741b9571ab3d7be2368a06fa6fc13c35e25f
+python3 tools/build_functions.py
+PYTHONPATH=src python3 -m unittest discover -s tests -q
+sh tools/run_native_matrix.sh
+sh tools/run_owui_parallel_gate.sh
+```
 
-На локальном официальном образе OWUI 0.13.5 запустите
-`sh tools/run_owui_parallel_gate.sh`.
-Сценарий устанавливает две Functions и одну карточку Router. Он проверяет
-группы A+B и A+A, передачу полных результатов и файлов Router и финальному
-агенту при укороченных штатных отчётах, повтор отчёта после сбоя, Allow, Deny
-и отзыв доступа к делегации.
-Он сверяет OpenAPI и Machine с ID пользователя и дочернего чата, проверяет
-наличие визуализации только у агента, у которого она включена. Дополнительный
-флаг `LHR_MCP_TRACE=1` включает измерение вызовов открытия и закрытия штатного
-MCP-клиента. Укажите `LHR_LEGACY_DIST` с сохранённой парой экспортов для проверки
-ссылок после замены Functions в той же базе. Пара с прежней служебной карточкой
-дополнительно проверяет, что ожидающий Allow продолжается на этой карточке.
+Контейнеры используют новую SQLite-базу и локального тестового провайдера.
+HTTP runner печатает digest, установленную версию и SHA-256 обоих экспортов.
+В режиме **Full** проверяются обычный ответ, передача с Tool-продолжением,
+A+B и A+A, артефакты, Stop, текущие права и восстановление передачи.
+Миграция 0.13.3 → 0.13.5 запускается отдельно через
+`sh tools/run_owui_migration_gate.sh`.
 
-Для браузерной проверки задайте также `LHR_BACKGROUND_GATE_CONTAINER` с именем
-временного контейнера. После сообщения о завершении четырёх заданий скопируйте
-`/tmp/lhr-parallel-gate/background-browser.json` из контейнера в локальный
-закрытый каталог. Запустите `node tools/parallel_background_browser.cjs`,
-передав локальный адрес порта 8080 контейнера и путь к этому файлу. Сценарий
-проверяет Threads, повторное открытие графика, Stop родителя и отдельного
-задания, а также Allow после перезагрузки. Чтобы завершить временный контейнер,
-создайте в нём файл `/tmp/lhr-parallel-gate/browser.finished`.
+### Браузерная проверка
+
+Запустите `LHR_BACKGROUND_GATE_CONTAINER=lhr-stock-browser sh tools/run_owui_parallel_gate.sh`.
+После сообщения о завершении четырёх заданий скопируйте
+`/tmp/lhr-parallel-gate/background-browser.json` в закрытый локальный каталог.
+Узнайте адрес через `docker port lhr-stock-browser 8080/tcp` и передайте его с
+префиксом `http://` и путь к JSON в `node tools/parallel_background_browser.cjs`.
+Если Playwright установлен отдельно, задайте `LHR_PLAYWRIGHT_MODULE` с путём
+к нему. Сценарий открывает публичную карточку Router, Threads и сохранённый
+дочерний график, перезагружает страницу и проверяет Stop основного и дочернего
+исполнения. Чтобы завершить стенд, выполните
+`docker exec lhr-stock-browser touch /tmp/lhr-parallel-gate/browser.finished`.
+
+Для проверки исторических ссылок при замене пары задайте `LHR_LEGACY_DIST`
+с каталогом предыдущих экспортов. Исторический сценарий подписей в заголовке
+описан в [документации дополнения](../docs/owui-tool-labels-addon.md).
+
+### Живой прогон GLM-5.3-Flash
+
+Укажите путь к закрытому файлу с ключом Z.ai. Стенд использует свежий
+контейнер OWUI и отправляет синтетические запросы в Z.ai Chat Completions.
+
+```sh
+LHR_ZAI_KEY_FILE=/path/to/private/zai-key sh tools/run_owui_parallel_gate.sh
+```
+
+Сценарий проверяет общий ответ, routing profile, same-chat handoff с Tool
+и A+B → C. Локальный наблюдатель записывает ID вызовов, наличие явного
+`content: null` и хеши размышлений. Последняя строка содержит параметры
+подключения, счётчики запросов, число доступных файлов и результат
+регенерации после контролируемого сбоя.

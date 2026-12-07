@@ -5,10 +5,18 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 if [ -n "${LHR_LEGACY_CONTEXT_GATE:-}" ]; then
     : "${LHR_LEGACY_DIST:?Set LHR_LEGACY_DIST to the saved pair of Functions}"
 fi
+if [ -n "${LHR_CONTEXT_GATE:-}" ] && [ -n "${LHR_LEGACY_DIST:-}${LHR_LEGACY_CONTEXT_GATE:-}" ]; then
+    printf '%s\n' 'The current context gate requires the staged current exports.' >&2
+    exit 2
+fi
 stage=$(mktemp -d "${TMPDIR:-/tmp}/lhr-owui-gate.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/tools"
-cp -R "$root/dist" "$stage/"
+python3 "$root/tools/build_functions.py" --destination "$stage/dist"
+for export in router_preparation lite_handoff_router; do
+    cmp "$root/dist/$export.py" "$stage/dist/$export.py"
+    shasum -a 256 "$stage/dist/$export.py"
+done
 cp "$root"/tools/*.py "$stage/tools/"
 cp -R "$root/tools/fixtures" "$stage/tools/"
 set -- ${1:+"--mount" "type=bind,source=$1,target=/fixture" "-e" "LHR_MIGRATED_FIXTURE=1"}
@@ -16,20 +24,41 @@ if [ -n "${LHR_LEGACY_DIST:-}" ]; then
     set -- "$@" --mount "type=bind,source=$LHR_LEGACY_DIST,target=/legacy-dist,readonly"
 fi
 if [ -n "${LHR_GATE_CONTAINER:-}" ]; then
-    set -- "$@" --name "$LHR_GATE_CONTAINER" -e PGATE_PROVIDER_URL=http://127.0.0.1:4000/v1 -e PGATE_PROVIDER_KEY
+    set -- "$@" --name "$LHR_GATE_CONTAINER" -e PGATE_PROVIDER_URL -e PGATE_PROVIDER_KEY
 fi
 network=none
+if [ -n "${LHR_ZAI_KEY_FILE:-}" ]; then
+    test -s "$LHR_ZAI_KEY_FILE"
+    network=bridge
+    set -- "$@" --mount "type=bind,source=$LHR_ZAI_KEY_FILE,target=/lhr-zai-key,readonly"
+fi
 browser_container=${LHR_BACKGROUND_GATE_CONTAINER:-${LHR_VISUAL_GATE_CONTAINER:-${LHR_LABELS_GATE_CONTAINER:-}}}
 if [ -n "$browser_container" ]; then
     network=bridge
     set -- "$@" --name "$browser_container" -e LHR_BACKGROUND_GATE_CONTAINER -e LHR_VISUAL_GATE_CONTAINER -e LHR_LABELS_GATE_CONTAINER \
          -p 127.0.0.1::8080 -p 127.0.0.1::8768
 fi
-image=${LHR_LABELS_GATE_IMAGE:-ghcr.io/open-webui/open-webui:v0.13.5-slim}
+image=ghcr.io/open-webui/open-webui@sha256:f5c36d2d6c39fa6dac100ef6907d741b9571ab3d7be2368a06fa6fc13c35e25f
+scenario=background-release
+if [ -n "${LHR_LABELS_GATE_CONTAINER:-}" ]; then
+    scenario=historical-labels
+    image=${LHR_LABELS_GATE_IMAGE:-$image}
+elif [ -n "${LHR_VISUAL_GATE_CONTAINER:-}" ]; then
+    scenario=visualization
+elif [ -n "${LHR_ZAI_KEY_FILE:-}" ]; then
+    scenario=live-zai
+elif [ -n "${LHR_CONTEXT_GATE:-}" ]; then
+    scenario=current-context
+elif [ -n "${LHR_LEGACY_CONTEXT_GATE:-}" ]; then
+    scenario=legacy-context
+elif [ -n "${LHR_BACKGROUND_GATE_CONTAINER:-}" ]; then
+    scenario=background-browser
+fi
+printf 'scenario=%s image=%s\n' "$scenario" "$image"
 docker run --rm --pull never --network "$network" "$@" \
     --mount "type=bind,source=$stage,target=/repo,readonly" \
     -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/repo/tools:/app/backend \
-    -e LHR_BACKGROUND_SMOKE -e LHR_MCP_TRACE -e LHR_LEGACY_CONTEXT_GATE \
+    -e LHR_BACKGROUND_SMOKE -e LHR_MCP_TRACE -e PGVECTOR_DB_URL -e LHR_CONTEXT_GATE -e LHR_LEGACY_CONTEXT_GATE -e LHR_APPROVAL_COMPAT \
     -w /app/backend --entrypoint sh "$image" -ec '
     export DATA_DIR=/tmp/lhr-parallel-gate/data
     export DATABASE_URL=sqlite:////tmp/lhr-parallel-gate/data/webui.db
@@ -49,6 +78,8 @@ docker run --rm --pull never --network "$network" "$@" \
     elif [ -n "${LHR_VISUAL_GATE_CONTAINER:-}" ]; then
         cp /repo/tools/*visualizer*.py /tmp/lhr-parallel-gate/
         python /tmp/lhr-parallel-gate/native_visualizer_gate_provider.py >/tmp/parallel-provider.log 2>&1 &
+    elif [ -f /lhr-zai-key ]; then
+        python /tmp/lhr-parallel-gate/parallel_zai_gate.py serve >/tmp/parallel-provider.log 2>&1 &
     else
         python /tmp/lhr-parallel-gate/parallel_gate_provider.py >/tmp/parallel-provider.log 2>&1 &
     fi
@@ -64,6 +95,9 @@ from native_environment import configure
 secret = os.environ["WEBUI_SECRET_KEY"]
 configure("data", Path(os.environ["DATA_DIR"]).parent)
 os.environ["WEBUI_SECRET_KEY"] = secret
+if os.environ.get("LHR_CONTEXT_GATE"):
+    os.environ.update(RAG_OPENAI_API_BASE_URL="http://127.0.0.1:8768/v1",
+                      RAG_OPENAI_API_KEY="fixture", RAG_EMBEDDING_MODEL="pgate-embedding")
 import uvicorn
 from open_webui.main import app
 from open_webui.models.config import Config
@@ -111,6 +145,7 @@ PY
 import json
 import os
 from pathlib import Path
+import socket
 import time
 from urllib.request import Request, urlopen
 
@@ -128,9 +163,20 @@ for _ in range(120):
         time.sleep(0.25)
         continue
     assert version == "0.13.5", version
+    print(f"Installed Open WebUI version={version}", flush=True)
     break
 else:
     raise AssertionError("Disposable Open WebUI did not start")
+
+if os.environ.get("LHR_CONTEXT_GATE"):
+    for _ in range(120):
+        try:
+            with socket.create_connection(("127.0.0.1", 5432), timeout=1):
+                break
+        except OSError:
+            time.sleep(0.25)
+    else:
+        raise AssertionError("Disposable pgvector did not start")
 
 provider = os.environ.get("PGATE_PROVIDER_URL")
 if provider:
@@ -159,6 +205,16 @@ token.touch(mode=0o600)
 token.write_text(account["token"])
 PY
     python parallel_gate.py setup
+    if [ -f /lhr-zai-key ]; then
+        python parallel_zai_gate.py
+        trap - EXIT
+        exit 0
+    fi
+    if [ -n "${LHR_CONTEXT_GATE:-}" ]; then
+        python parallel_context_gate.py
+        trap - EXIT
+        exit 0
+    fi
     if [ -n "${LHR_BACKGROUND_SMOKE:-}" ] ||
         [ -z "${LHR_LABELS_GATE_CONTAINER:-}${LHR_VISUAL_GATE_CONTAINER:-}${LHR_LEGACY_CONTEXT_GATE:-}" ]; then
         python parallel_background_smoke.py
@@ -182,7 +238,7 @@ PY
     cp /legacy-dist/lite_handoff_router.py /legacy-dist/router_preparation.py dist/
     python resource_acceptance.py install
     if [ -n "${PGATE_PROVIDER_URL:-}" ]; then
-        python parallel_context_gate.py
+        python parallel_legacy_context_gate.py
         trap - EXIT
         exit 0
     fi
@@ -206,6 +262,6 @@ finally:
     gate.api("/api/v1/configs/import", {"config": config})
 print("Truncated routing receipts surfaced a visible error with no retry or downstream handoff")
 PY
-    python parallel_context_gate.py
+    python parallel_legacy_context_gate.py
     trap - EXIT
 '

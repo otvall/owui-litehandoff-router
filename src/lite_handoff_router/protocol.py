@@ -134,7 +134,8 @@ async def delegate(adapter, request, user, state, agent_id):
                "router_calls": list(state.get("audit") or [])}
     if state.get("parallel", {}).get("source_reply_id"):
         call = next(call for call in state["audit"] if call["generation"] == state["generation"])
-        await adapter.accept_background_handoff(state, user, agent_id, call["id"])
+        state["background_handoff"] = await adapter.accept_background_handoff(
+            state, user, agent_id, call["id"], pending["nonce"])
     state["pending"].append(pending)
     state["phase"] = "pending-handoff"
     return json.dumps(pending, ensure_ascii=False)

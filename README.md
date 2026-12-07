@@ -1,7 +1,7 @@
 # OWUI Lite Handoff Router
 
-Router для Open WebUI **0.13.5**: самостоятельный ответ или передача
-текущего запроса разрешённому агенту через routing Skill и `lite_delegate`.
+Router для официального Open WebUI **0.13.5** в режиме Tool execution `full`. Он отвечает самостоятельно или передаёт
+текущий запрос разрешённому агенту через routing Skill и `lite_delegate`.
 Для составной задачи `delegate_task` отправляет независимые задания штатным
 фоновым сабагентам OWUI. После получения результатов Router может передать
 итоговую работу C.
@@ -10,8 +10,9 @@ Router для Open WebUI **0.13.5**: самостоятельный ответ �
 с правами владельца соответствующей Workspace Model. Личность пользователя,
 его UserValves, OAuth и доступ к чатам/обычным файлам сохраняются.
 
-Установочный комплект: один Filter и один Pipe со встроенными управляющими Tools. Runtime использует
-библиотеки OWUI и доступные внутри контура модели/сервисы.
+Установите один Filter и один Pipe со встроенными управляющими Tools. Назначьте
+Filter единственной публичной карточке Router. OWUI показывает статус передачи,
+карточки Tools, дочерние чаты в **Status → Threads** и **Stop** для активных задач.
 
 `tool_result_history_limit` в Router Preparation сохраняет N свежих рабочих
 Tool results из прошлых ходов в контексте модели и заменяет остальные плашкой
@@ -38,10 +39,9 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 ```
 
 План и критерии приёмки фонового режима находятся в
-[OpenSpec](openspec/changes/use-native-background-subagents/tasks.md).
+[OpenSpec](openspec/changes/harden-stock-owui-router/tasks.md).
 
 Установите Functions `dist/router_preparation.py` и `dist/lite_handoff_router.py`.
-Для OWUI 0.13.3 используйте [предыдущую пару Functions](docs/setup.md#обновление-и-откат).
+Перенос истории с 0.13.3 описан в разделе [Обновление и откат](docs/setup.md#обновление-и-откат).
 Отдельный Tool `dist/routing_skill_authoring.py` устанавливается по инструкции помощника.
-Версия указана информационно в metadata; runtime не ограничивает запуск по номеру версии.
 При обновлении сохраните и восстановите `AGENTS` и Valves обеих Functions.

@@ -77,20 +77,28 @@ class Filter:
             native_report = __request__.scope.get("path") == "/api/v1/subagents/internal" and native_child(incoming)
             replay = metadata.get("regeneration_message_id")
             if native_report or replay:
-                report = await adapter.background_report(user, state, message, incoming, replay=None if native_report else replay)
+                report = await adapter.background_report(user, state, message, replay=None if native_report else replay)
             else:
                 report = None
             if native_report or report:
                 # A native report alone does not attest the original group's outcome.
                 state["parallel"].update(status="awaiting_verified_results", max_tasks=0)
                 if report:
-                    reply_id, original, results, ready, rejected = report
+                    reply_id, report_id, original, results, ready, rejected, stale = report
                     successful = all(result["status"] == "completed" for result in results)
-                    status = "completed" if successful else "partial"
-                    if ready.get("accepted") or ready.get("consumed"):
+                    status = "completed" if successful and not stale else "partial"
+                    handoff = ready.get("accepted")
+                    if ready.get("delivered"):
+                        state["background_delivered"] = ready["delivered"]
+                    elif handoff and replay and not native_report and not stale and handoff.get("report_id") == report_id:
+                        if not successful or rejected:
+                            raise ValueError("The original background group is incomplete or unavailable.")
+                        state["background_handoff"] = handoff
+                        state["background_retry"] = True
+                    elif handoff:
                         status = "delivered"
                     state["parallel"].update(status=status, results=results, source_reply_id=reply_id,
-                                             rejected_followup=bool(rejected))
+                                             report_id=report_id, rejected_followup=rejected)
                     state["background_question"] = original
         state["routing_only_skill_ids"] = ([source["skill_id"]] if source.get("skill_id")
                                            else [sid.lower() for sid in AGENTS.values()])
@@ -101,6 +109,24 @@ class Filter:
             "events": [],
         }
         await record_routing_event(adapter, state, user)
+        return body
+
+    async def outlet(self, body: dict, __request__, __user__: dict):
+        state = __request__.scope.get(SCOPE_KEY) or {}
+        if (state.get("background_reply_id") and state["background_reply_id"] == body.get("id")
+                and state["message_id"] == body["id"] and state["chat_id"] == body.get("chat_id")
+                and state["user_id"] == __user__.get("id")):
+            observed = state.get("observed_background_reply") or {}
+            if observed.get("status") == "completed":
+                adapter = OWUIAdapter()
+                user = await adapter.user(state["user_id"])
+                await adapter.record_background_outcome(state, user, observed["text"])
+        if (state.get("background_attempt") and state.get("background_terminal_status") == "completed"
+                and state["message_id"] == body.get("id") and state["chat_id"] == body.get("chat_id")
+                and state["user_id"] == __user__.get("id")):
+            adapter = OWUIAdapter()
+            user = await adapter.user(state["user_id"])
+            await adapter.finish_background_attempt(state, user, completed=True)
         return body
 
     async def request(self, body: dict, __request__, __user__: dict, __metadata__: dict,

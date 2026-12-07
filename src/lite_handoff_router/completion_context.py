@@ -5,6 +5,7 @@ from copy import deepcopy
 from .agent_history_block import pack_agent_history
 from .context_budget import check_context_budget, estimate_context_budget, input_budget, shorten_current_tool_results
 from .context_policy import summary_model_id
+from .history import tool_search_identity
 from .observation import check_initial_stream, observe_response, routing_completion_status
 from .prompt_usage import last_prompt_tokens, prompt_token_count, remember_prompt_usage
 from .protocol import last_user
@@ -131,6 +132,11 @@ class CompletionContext:
                 response = await self.send()
         executor = {"kind": "agent", "agent_id": self.target} if self.target else {"kind": "router"}
         generation = self.state.get("generation", 0) + 1
+        registry = self.draft["metadata"].get("tools") or {}
+        if tool_search_identity(registry.get("call_tool") or {}) == ("builtin:call_tool", "builtin"):
+            self.state.setdefault("tool_search_registries", {})[generation] = {
+                name: tool_search_identity(tool) for name, tool in registry.items()
+            }
         summary_key = self.summary.applied_summary_key() if self.summary else None
 
         async def record_usage(usage):
@@ -147,8 +153,8 @@ class CompletionContext:
                                           action="lite_prompt_usage")
 
         async def record_outcome(status):
-            if original_child_reply:
-                await self.adapter.record_background_outcome(self.state, self.user, status)
+            if self.state.get("background_attempt"):
+                self.state["background_terminal_status"] = status
             if not self.target and self.state.get("preparation_filter_id") and self.state.get("chat_id"):
                 await self.adapter.attest_background_calls(self.user, self.state)
             await record_routing_event(self.adapter, self.state, self.user, "execution", status, self.target)
@@ -156,12 +162,14 @@ class CompletionContext:
         usage_handler = record_usage if self.target or self.summary else None
         original_child_reply = bool(self.state.get("background_reply_id")
                                     and self.state["background_reply_id"] == self.state["message_id"])
-        trace_handler = record_outcome if original_child_reply or self.state.get("routing_trace") is not None else None
+        trace_handler = record_outcome if self.state.get("routing_trace") is not None else None
         if hasattr(response, "body_iterator"):
-            return observe_response(response, self.state, executor, on_usage=usage_handler, on_finish=trace_handler)
+            return observe_response(response, self.state, executor, on_usage=usage_handler,
+                                    on_finish=trace_handler, observe_text=original_child_reply, reasoning_model=self.state.get("reasoning_wire_model") or self.model_id)
         if usage_handler:
             await usage_handler(response.get("usage") if isinstance(response, dict) else None)
-        observed = observe_response(response, self.state, executor)
+        observed = observe_response(response, self.state, executor, observe_text=original_child_reply,
+                                    reasoning_model=self.state.get("reasoning_wire_model") or self.model_id)
         if trace_handler:
             status = routing_completion_status(response) if isinstance(response, dict) else None
             await trace_handler(status or "incomplete")

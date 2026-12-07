@@ -215,7 +215,7 @@ def verify_sequential_approval(token, transport, user_id, decision="approve"):
     rows = [gate.api(f"/api/v1/chats/{child['id']}", token=token) for child in children]
     observed = {}
     for row in rows:
-        binding = row["meta"].get("lite_background") or {}
+        binding = row["meta"].get("lite_background", {}).get("value") or {}
         observed[binding.get("call_id")] = (row["chat"]["models"][0], binding.get("agent_id"),
                                              binding.get("parent_message_id"), binding.get("user_id"))
         assert row["user_id"] == user_id, row["user_id"]
@@ -245,14 +245,21 @@ def verify_late_reports(token):
     assert messages[run["message_id"]].get("done"), messages
     next_run = product.start("general question", chat_id=run["chat_id"], parent_id=run["message_id"])
     for _ in range(160):
-        messages = gate.api(path, token=token)["chat"]["history"]["messages"]
-        reports = [message for message in messages.values() if
-                   (message.get("meta") or {}).get("type") == "subagent"]
-        if (len(reports) >= 3 and messages.get(next_run["message_id"], {}).get("done")
-                and len(gate.api(path + "/children", token=token)) == 4):
+        parent = gate.api(path, token=token)
+        messages = parent["chat"]["history"]["messages"]
+        record = parent["meta"].get("lite_background_ready", {}).get(run["message_id"], {}).get("value", {})
+        reports = [messages[report_id] for report_id in record.get("reports", [])]
+        reported_children = {
+            child_id for message in reports for meta in [message["meta"]]
+            for child_id in meta.get("subagent_chat_ids", [meta.get("subagent_chat_id")])
+        }
+        children = set(gate.children(run["chat_id"]))
+        if len(children) == 4 and children == reported_children and messages.get(next_run["message_id"], {}).get("done"):
             break
         time.sleep(0.25)
-    assert len(reports) >= 3, reports
+    assert len(children) == 4 and reported_children == children, (reports, children)
+    assert any("Late report" in report["content"] for report in reports), reports
+    assert not record.get("accepted"), record
     assert not any(item.get("name") == "lite_delegate"
                    for message in messages.values() for item in (message.get("output") or [])), list(messages.values())
     assert "General answer" in messages[next_run["message_id"]]["content"]
@@ -278,7 +285,7 @@ def verify_result_packets(token):
         wait_for_parent_text(run, token, text)
         children = gate.children(run["chat_id"])
         assert len(children) == 2, children
-        children = [gate.api(f"/api/v1/chats/{child}", token=token)["meta"]["lite_background"] for child in children]
+        children = [gate.api(f"/api/v1/chats/{child}", token=token)["meta"]["lite_background"]["value"] for child in children]
         assert len({child["call_id"] for child in children}) == 2, children
         agents = sorted(child["agent_id"] for child in children)
         assert agents == ["agent-a-pgate", "agent-a-pgate" if "SAME_AGENT" in question else "agent-b-pgate"], agents
@@ -289,11 +296,11 @@ def verify_result_packets(token):
         for _ in range(120):
             for entry in gate.api(path + "/children", token=token):
                 child = gate.api(f"/api/v1/chats/{entry['id']}", token=token)
-                binding = child["meta"].get("lite_background") or {}
+                binding = child["meta"].get("lite_background", {}).get("value") or {}
                 if binding.get("agent_id") != "agent-a-pgate" or entry["status"] != "done":
                     continue
                 original_reply = child["chat"]["history"]["messages"][binding["reply_id"]]
-                if original_reply.get("done") and original_reply.get("files"):
+                if binding.get("outcome") and original_reply.get("done") and original_reply.get("files"):
                     break
             else:
                 time.sleep(0.25)
@@ -301,6 +308,12 @@ def verify_result_packets(token):
             break
         else:
             raise AssertionError("Agent A did not produce its full answer and file")
+        original_text = binding["outcome"]["result"]
+        assert original_text.startswith("FORECAST_A:") and len(original_text) > 3000
+        worker_path = f"/api/v1/chats/{entry['id']}"
+        changed = gate.api(f"{worker_path}/messages/{binding['reply_id']}",
+                           {"content": "Edited worker response"}, token=token)
+        assert changed["chat"]["history"]["messages"][binding["reply_id"]]["content"] == "Edited worker response"
         child_run = product.start("BACKGROUND_CHILD_FOLLOWUP", chat_id=entry["id"], parent_id=binding["reply_id"])
         assert product.finish(child_run)["message"]["content"] == "Unrelated child follow-up"
         artifact = original_reply["files"][0]["id"]
@@ -319,7 +332,135 @@ def verify_result_packets(token):
         Path("background-partial-released").touch()
     messages = wait_for_parent_text(run, token, "Router preserved partial results.")
     assert not any(item.get("name") == "lite_delegate" for message in messages for item in message.get("output") or [])
+    original = next(reply for reply in messages if reply.get("content") == "Router preserved partial results.")
+    by_id = {message["id"]: message for message in messages}
+    report = by_id[original["parentId"]]
+    record = gate.api(path, token=token)["meta"]["lite_background_ready"][run["message_id"]]["value"]
+    assert report["id"] in record["reports"] and not record.get("accepted"), record
+    assert original_text not in report["content"], report["id"]
+    reply_id = str(uuid4())
+    gate.api("/api/chat/completions", {
+        "model": "lhr-parallel", "chat_id": run["chat_id"], "parent_id": report["parentId"], "id": reply_id,
+        "session_id": "partial-replay-" + reply_id, "stream": True, "params": {"tool_approval_mode": "full"},
+        "messages": [{"role": "user", "content": report["content"]}], "user_message": report,
+        "regeneration_message_id": original["id"],
+    }, token=token)
+    replayed = product.finish({**run, "message_id": reply_id})
+    assert replayed["message"]["content"] == original["content"], replayed["message"]
+    assert len(replayed["children"]) == 2, replayed["children"]
+    assert not any(item.get("name") == "lite_delegate" for item in replayed["message"].get("output") or [])
     print("Router and C received complete packets; the partial packet kept A's original reply and omitted its revoked file")
+
+
+def verify_tool_artifact(token):
+    def artifact(run):
+        for child_id in gate.children(run["chat_id"]):
+            child = gate.api(f"/api/v1/chats/{child_id}", token=token)
+            binding = child["meta"]["lite_background"]["value"]
+            if binding["agent_id"] != "agent-a-pgate":
+                continue
+            reply = child["chat"]["history"]["messages"][binding["reply_id"]]
+            assert not reply.get("files"), reply.get("files")
+            calls = {item["call_id"] for item in reply["output"] if item.get("name") == "profile_finish"}
+            urls = {part["image_url"] for item in reply["output"] if item.get("type") == "function_call_output"
+                    and item.get("call_id") in calls for part in item["output"] if part.get("type") == "input_image"}
+            identifiers = [file["id"] for file in binding["outcome"]["files"]]
+            assert identifiers and len(identifiers) == len(set(identifiers)), identifiers
+            assert any(f"/api/v1/files/{identifiers[0]}/content" in url for url in urls), [url[:120] for url in urls]
+            return identifiers[0]
+        raise AssertionError("A's original Tool artifact could not be found")
+
+    complete = product.start("BACKGROUND_TWO BACKGROUND_TOOL_ARTIFACT")
+    messages = wait_for_parent_text(complete, token, "Presentation ready from both complete forecasts.")
+    assert len(gate.children(complete["chat_id"])) == 2
+    assert artifact(complete)
+    final = next(m for m in messages if "Presentation ready from both complete forecasts." in (m.get("content") or ""))
+    assert any(item.get("name") == "make_presentation" and item["status"] == "completed" for item in final["output"])
+
+    run = product.start("BACKGROUND_TWO BACKGROUND_TOOL_ARTIFACT BACKGROUND_ARTIFACT_REVOKE")
+    path = f"/api/v1/chats/{run['chat_id']}"
+    failure = None
+    for _ in range(160):
+        parent = gate.api(path, token=token)
+        history = parent["chat"]["history"]["messages"]
+        failure = next((message for message in history.values()
+                        if "Injected pause before artifact delivery" in str(message.get("error"))), None)
+        if failure and not gate.api(f"/api/tasks/chat/{run['chat_id']}", token=token)["task_ids"]:
+            break
+        time.sleep(0.25)
+    assert failure, [(message["id"], message.get("error")) for message in history.values()]
+    identifier = artifact(run)
+    try:
+        gate.api(f"/api/v1/files/{identifier}", token=token, method="DELETE")
+    except RuntimeError as error:
+        assert "Error deleting files" in str(error), error
+    report = history[failure["parentId"]]
+    reply_id = str(uuid4())
+    Path("background-artifact-retry").touch()
+    gate.api("/api/chat/completions", {
+        "model": "lhr-parallel", "chat_id": run["chat_id"], "parent_id": report["parentId"], "id": reply_id,
+        "session_id": "artifact-replay-" + reply_id, "stream": True, "params": {"tool_approval_mode": "full"},
+        "messages": [{"role": "user", "content": report["content"]}], "user_message": report,
+        "regeneration_message_id": failure["id"],
+    }, token=token)
+    replayed = product.finish({**run, "message_id": reply_id})
+    assert "required background artifact" in str(replayed["message"].get("error")), replayed["message"].get("error")
+    assert len(replayed["children"]) == 2 and not any(
+        item.get("name") == "make_presentation" for item in replayed["message"].get("output") or [])
+    print("C opened an artifact saved only in Tool output; replay surfaced a revoked required input")
+
+
+def verify_full_tool_search(token, filter_url):
+    config = gate.api("/api/v1/configs/export")
+    valves = gate.api(filter_url)
+    agent = next(model for model in gate.api("/api/v1/models/all") if model["id"] == "agent-a-pgate")
+    release = Path("background-search-revoke-released")
+    try:
+        gate.api(filter_url + "/update", {**valves, "tool_result_history_limit": 0})
+        gate.api("/api/v1/configs/import", {"config": {
+            "chat.tool_search.enable": True, "chat.tool_search.defer_threshold": 0,
+            "chat.tool_search.always_loaded": [],
+        }})
+        run = product.start("BACKGROUND_TWO BACKGROUND_SEARCH_FULL")
+        wait_for_parent_text(run, token, "Search group complete.")
+        assert len(gate.children(run["chat_id"])) == 2
+
+        run = product.start("BACKGROUND_TWO BACKGROUND_SEARCH_FULL_REVOKE")
+        for _ in range(160):
+            if Path("background-search-revoke-paused").exists():
+                break
+            time.sleep(0.25)
+        assert Path("background-search-revoke-paused").exists()
+        meta = {**agent["meta"], "toolIds": [tool for tool in agent["meta"]["toolIds"] if tool != "pgate_lookup_a"]}
+        gate.api("/api/v1/models/model/update", {**agent, "meta": meta})
+        release.touch()
+        wait_for_parent_text(run, token, "Search group complete.")
+        assert len(gate.children(run["chat_id"])) == 2
+    finally:
+        release.touch()
+        gate.api("/api/v1/models/model/update", agent)
+        gate.api(filter_url + "/update", valves)
+        gate.api("/api/v1/configs/import", {"config": config})
+    print("Both workers kept their own Tool Search pair at N=0; the revoked operation was absent")
+
+
+def verify_provider_reasoning(token):
+    config = gate.api("/openai/config")
+    index = next(str(i) for i, url in enumerate(config["OPENAI_API_BASE_URLS"]) if url.endswith(":8768/v1"))
+    connections = dict(config.get("OPENAI_API_CONFIGS") or {})
+    connections[index] = {**(connections.get(index) or {}), "provider": "vllm"}
+    try:
+        gate.api("/openai/config/update", {**config, "OPENAI_API_CONFIGS": connections})
+        gate.api("/api/models")
+        handoff = product.finish(product.start("handoff a BACKGROUND_REASONING"))["message"]
+        assert handoff["content"].startswith("FORECAST_A:") and not handoff.get("error"), handoff
+        run = product.start("BACKGROUND_TWO BACKGROUND_REASONING")
+        wait_for_parent_text(run, token, "Presentation ready from both complete forecasts.")
+        assert len(gate.children(run["chat_id"])) == 2
+    finally:
+        gate.api("/openai/config/update", config)
+        gate.api("/api/models")
+    print("Provider fields kept ordered reasoning with each executor and dropped the previous executor's reasoning")
 
 
 def verify_selected_image(token):
@@ -362,7 +503,7 @@ def verify_delivery_recovery(token):
             break
         time.sleep(0.25)
     assert failed, [(m.get("id"), m.get("error")) for m in history.values()]
-    record = parent["meta"]["lite_background_ready"][run["message_id"]]
+    record = parent["meta"]["lite_background_ready"][run["message_id"]]["value"]
     report = history[failed["parentId"]]
     assert report["id"] in record["reports"] and not record.get("accepted"), record
 
@@ -380,7 +521,7 @@ def verify_delivery_recovery(token):
     with ThreadPoolExecutor(2) as executor:
         replies = [future.result() for future in (executor.submit(replay), executor.submit(replay))]
     wait_for_parent_text(run, token, "Presentation ready from both complete forecasts.")
-    accepted = saved()["meta"]["lite_background_ready"][run["message_id"]]["accepted"]
+    accepted = saved()["meta"]["lite_background_ready"][run["message_id"]]["value"]["accepted"]
     assert accepted["message_id"] in replies, accepted
     repeated = replay()
     for _ in range(120):
@@ -389,11 +530,203 @@ def verify_delivery_recovery(token):
         if history.get(repeated, {}).get("done"):
             break
         time.sleep(0.25)
-    assert history[repeated]["content"] == "Background handoff already accepted.", history[repeated]
-    assert parent["meta"]["lite_background_ready"][run["message_id"]]["accepted"] == accepted
+    assert history[repeated]["content"] == "Background handoff already completed.", history[repeated]
+    assert parent["meta"]["lite_background_ready"][run["message_id"]]["value"]["accepted"] == accepted
     assert sum("Presentation ready from both complete forecasts." in (message.get("content") or "")
                for message in history.values() if message.get("role") == "assistant") == 1
+    assert presentation_counts("BACKGROUND_RECOVERY") == (2, 1), presentation_counts("BACKGROUND_RECOVERY")
     print("The saved report recovered an interrupted handoff; concurrent replays and a later replay ran C once")
+
+
+def verify_accepted_delivery_recovery(token):
+    c = next(model for model in gate.api("/api/v1/models/all") if model["id"] == "agent-c-pgate")
+    inlet = "background_c_prep_probe"
+    code = """from pathlib import Path
+
+class Filter:
+    async def inlet(self, body):
+        if "BACKGROUND_C_PREP_RETRY" in str(body["messages"]) and not Path(
+                "/tmp/lhr-parallel-gate/background-c-prep-ready").exists():
+            raise ValueError("Injected C preparation failure")
+        return body
+"""
+    row = product.upsert("functions", inlet, {"id": inlet, "name": "C preparation failure fixture",
+                                             "content": code, "meta": {}})
+    if not row["is_active"]:
+        gate.api(f"/api/v1/functions/id/{inlet}/toggle", {})
+    gate.api("/api/v1/models/model/update", {**c, "meta": {**c["meta"], "filterIds": [inlet]}})
+    try:
+        verify_accepted_delivery_case(token, "BACKGROUND_C_PREP_RETRY", "Injected C preparation failure",
+                                      lambda: Path("background-c-prep-ready").touch())
+    finally:
+        gate.api("/api/v1/models/model/update", c)
+    verify_accepted_delivery_case(token, "BACKGROUND_C_PROVIDER_RETRY", "Injected first C request failure",
+                                  lambda: Path("background-c-provider-ready").touch())
+
+    config = gate.api("/api/v1/configs/export")
+    def truncate():
+        for _ in range(160):
+            if Path("background-truncation-paused").exists():
+                break
+            time.sleep(0.25)
+        assert Path("background-truncation-paused").exists()
+        gate.api("/api/v1/configs/import", {"config": {"tools.output_max_chars": 80}})
+        Path("background-truncation-released").touch()
+
+    try:
+        verify_accepted_delivery_case(token, "BACKGROUND_C_TRUNCATED", "OWUI truncated a routing Tool result",
+                                      lambda: gate.api("/api/v1/configs/import", {"config": config}), before=truncate)
+    finally:
+        Path("background-truncation-released").touch()
+        gate.api("/api/v1/configs/import", {"config": config})
+
+
+def verify_accepted_delivery_case(token, scenario, error, release, *, before=None):
+    run = product.start("BACKGROUND_TWO " + scenario)
+    path = f"/api/v1/chats/{run['chat_id']}"
+    if before:
+        before()
+    failed = None
+    for _ in range(160):
+        parent = gate.api(path, token=token)
+        history = parent["chat"]["history"]["messages"]
+        failed = next((message for message in history.values() if error in str(message.get("error"))), None)
+        if failed and not gate.api(f"/api/tasks/chat/{run['chat_id']}", token=token)["task_ids"]:
+            break
+        time.sleep(0.25)
+    assert failed, [(m["id"], m.get("error")) for m in history.values()]
+    record = parent["meta"]["lite_background_ready"][run["message_id"]]["value"]
+    handoff = record["accepted"]
+    assert handoff["message_id"] == failed["id"] and not record.get("delivered"), record
+    assert not any(item.get("name") == "make_presentation" for item in failed.get("output") or [])
+    report = history[failed["parentId"]]
+    reply_id = str(uuid4())
+    release()
+    gate.api("/api/chat/completions", {
+        "model": "lhr-parallel", "chat_id": run["chat_id"], "parent_id": report["parentId"], "id": reply_id,
+        "session_id": "accepted-replay-" + reply_id, "stream": True, "params": {"tool_approval_mode": "full"},
+        "messages": [{"role": "user", "content": report["content"]}], "user_message": report,
+        "regeneration_message_id": failed["id"],
+    }, token=token)
+    replayed = product.finish({**run, "message_id": reply_id})
+    assert len(replayed["children"]) == 2, replayed["children"]
+    assert replayed["message"]["content"] == "Presentation ready from both complete forecasts.", replayed["message"]
+    for _ in range(120):
+        record = gate.api(path, token=token)["meta"]["lite_background_ready"][run["message_id"]]["value"]
+        if record.get("delivered") == reply_id:
+            break
+        time.sleep(0.25)
+    assert record["accepted"] == handoff and record.get("delivered") == reply_id, record
+    print(scenario + " recovered the original accepted C delivery")
+
+
+def presentation_counts(scenario):
+    return tuple(sum(scenario in line for line in Path(name).read_text().splitlines())
+                 for name in ("presentation-requests.log", "presentation-actions.log"))
+
+
+def verify_c_attempt_guards(token):
+    c = next(model for model in gate.api("/api/v1/models/all") if model["id"] == "agent-c-pgate")
+    for action in ("stop", "branch", "revoke"):
+        scenario = "BACKGROUND_C_GUARD_" + action.upper()
+        run = product.start("BACKGROUND_TWO " + scenario)
+        chat_id = run["chat_id"]
+        path = f"/api/v1/chats/{chat_id}"
+        marker = Path("background-c-" + action + "-paused")
+        release = Path("background-c-" + action + "-released")
+        for _ in range(160):
+            if marker.exists():
+                break
+            time.sleep(0.25)
+        assert marker.exists(), scenario
+        parent = gate.api(path, token=token)
+        record = parent["meta"]["lite_background_ready"][run["message_id"]]["value"]
+        assert record["attempts"][record["attempt_id"]]["status"] == "running", record
+        try:
+            if action == "stop":
+                gate.api(f"/api/tasks/chat/{chat_id}/stop", {}, token=token)
+            elif action == "branch":
+                root = parent["chat"]["history"]["messages"][run["message_id"]]["parentId"]
+                alternative = product.start("general question", chat_id=chat_id, parent_id=root)
+                product.finish(alternative)
+            else:
+                gate.api("/api/v1/models/model/access/update", {"id": c["id"], "access_grants": []})
+            release.touch()
+            for _ in range(160):
+                tasks = gate.api(f"/api/tasks/chat/{chat_id}", token=token)["task_ids"]
+                if not tasks:
+                    break
+                time.sleep(0.25)
+            assert not tasks, tasks
+            parent = gate.api(path, token=token)
+            record = parent["meta"]["lite_background_ready"][run["message_id"]]["value"]
+            assert not record.get("delivered"), record
+            assert presentation_counts(scenario) == (1, 0), (scenario, presentation_counts(scenario))
+        finally:
+            release.touch()
+            if action == "revoke":
+                gate.api("/api/v1/models/model/access/update", {"id": c["id"], "access_grants": c["access_grants"]})
+    print("C reserved one provider request and performed zero Tools after Stop, a branch switch, or revoked access")
+
+
+def verify_c_action_recovery(token):
+    for case in ("CONFIRMED", "UNKNOWN"):
+        scenario = "BACKGROUND_C_ACTION_" + case
+        run = product.start("BACKGROUND_TWO " + scenario)
+        chat_id = run["chat_id"]
+        path = f"/api/v1/chats/{chat_id}"
+        task_path = f"/api/tasks/chat/{chat_id}"
+
+        def group():
+            return gate.api(path, token=token)["meta"]["lite_background_ready"][run["message_id"]]["value"]
+
+        for _ in range(160):
+            requests, actions = presentation_counts(scenario)
+            if actions and (case == "UNKNOWN" or not gate.api(task_path, token=token)["task_ids"]):
+                break
+            time.sleep(0.25)
+        assert actions == 1, (case, requests, actions)
+        if case == "UNKNOWN":
+            gate.api(task_path + "/stop", {}, token=token)
+            for _ in range(160):
+                if not gate.api(task_path, token=token)["task_ids"]:
+                    break
+                time.sleep(0.25)
+        saved = group()
+        handoff = saved["accepted"]
+        action, = saved["actions"]
+        assert bool(action.get("result")) == (case == "CONFIRMED"), action
+        if case == "CONFIRMED":
+            wire = json.loads(Path("background-c-action-confirmed.json").read_text())
+            assert action["call"]["id"] == wire["call_id"] and action["result"]["content"] == wire["content"], action
+
+        def replay():
+            reply_id = str(uuid4())
+            history = gate.api(path, token=token)["chat"]["history"]["messages"]
+            report = history[handoff["report_id"]]
+            gate.api("/api/chat/completions", {
+                "model": "lhr-parallel", "chat_id": chat_id, "parent_id": report["parentId"], "id": reply_id,
+                "session_id": "action-replay-" + reply_id, "stream": True, "params": {"tool_approval_mode": "full"},
+                "messages": [{"role": "user", "content": report["content"]}], "user_message": report,
+                "regeneration_message_id": handoff["message_id"],
+            }, token=token)
+            return product.finish({**run, "message_id": reply_id})
+
+        result = replay()
+        assert len(result["children"]) == 2, result["children"]
+        if case == "UNKNOWN":
+            assert "outcome of background Tool make_presentation is unknown" in str(result["message"]["error"])
+            assert presentation_counts(scenario) == (1, 1)
+        else:
+            assert result["message"]["content"] == "Presentation ready from both complete forecasts.", result["message"]
+            for _ in range(120):
+                if group().get("delivered") == result["message_id"]:
+                    break
+                time.sleep(0.25)
+            assert group().get("delivered") == result["message_id"], group()
+            assert replay()["message"]["content"] == "Background handoff already completed."
+            assert presentation_counts(scenario) == (3, 1), presentation_counts(scenario)
+    print("C reused the confirmed Tool pair and left the stopped action at one execution with an unknown outcome")
 
 
 def verify_switched_branch(token):
@@ -430,21 +763,33 @@ def verify_switched_branch(token):
         time.sleep(0.25)
     else:
         raise AssertionError("The stale continuation did not reject its handoff")
-    assert not parent["meta"]["lite_background_ready"][run["message_id"]].get("accepted")
+    assert not parent["meta"]["lite_background_ready"][run["message_id"]]["value"].get("accepted")
     print("A branch switch during delivery rejected the stale handoff")
 
 
 def verify_stopped_group(token):
     run = product.start("BACKGROUND_STOP_PROBE")
     path = "/api/v1/chats/" + run["chat_id"]
-    for _ in range(120):
-        children = gate.api(path + "/children", token=token)
-        if len(children) == 4 and any(child["status"] == "running" for child in children):
-            break
-        time.sleep(0.1)
-    assert len(children) == 4, children
-    stopped = next(child for child in children if child["status"] == "running")
-    gate.api("/api/tasks/chat/" + stopped["id"] + "/stop", {}, token=token)
+    ready = Path("background-stop-ready.log")
+    release = Path("background-stop-released")
+    try:
+        for _ in range(120):
+            children = gate.api(path + "/children", token=token)
+            if (len(children) == 4 and all(child["status"] == "running" for child in children)
+                    and ready.exists() and len(ready.read_text().splitlines()) == 4):
+                break
+            time.sleep(0.1)
+        assert len(children) == 4 and all(child["status"] == "running" for child in children), children
+        stopped = children[0]
+        gate.api("/api/tasks/chat/" + stopped["id"] + "/stop", {}, token=token)
+        for _ in range(120):
+            active = gate.api("/api/tasks/chat/" + stopped["id"], token=token)["task_ids"]
+            if not active:
+                break
+            time.sleep(0.1)
+        assert not active, active
+    finally:
+        release.touch()
     for _ in range(120):
         children = gate.api(path + "/children", token=token)
         if all(child["status"] == "done" for child in children):
@@ -452,7 +797,8 @@ def verify_stopped_group(token):
         time.sleep(0.25)
     parent = gate.api(path, token=token)
     assert len(children) == 4 and all(child["status"] == "done" for child in children), children
-    assert not (parent.get("meta") or {}).get("lite_background_ready"), parent.get("meta")
+    record = parent["meta"].get("lite_background_ready", {}).get(run["message_id"], {}).get("value", {})
+    assert not record.get("accepted"), record
     assert not any(item.get("name") == "lite_delegate" for message in parent["chat"]["history"]["messages"].values()
                    for item in (message.get("output") or []))
 
@@ -468,7 +814,8 @@ def verify_repeated_group(token):
         time.sleep(0.25)
     assert len(children) == 4 and all(child["status"] == "done" for child in children), children
     assert (parent.get("meta") or {}).get("lite_background_rejected", {}).get(run["message_id"])
-    assert not (parent.get("meta") or {}).get("lite_background_ready"), parent.get("meta")
+    record = parent["meta"].get("lite_background_ready", {}).get(run["message_id"], {}).get("value", {})
+    assert not record.get("accepted"), record
 
 
 def verify_mcp_cleanup(token):
@@ -518,8 +865,17 @@ def verify_dispatch_controls(service, token, filter_url):
             time.sleep(0.25)
         assert reply.get("done"), reply
         assert len(gate.api(path + "/children", token=token)) == count, (question, reply)
+        return reply
 
-    run("BACKGROUND_BAD_TARGET")
+    invalid = run("BACKGROUND_TWO BACKGROUND_BAD_TARGET")
+    calls = [item for item in invalid["output"] if item.get("type") == "function_call"
+             and item.get("name") == "delegate_task"]
+    assert not any(item.get("name") == "lite_delegate" for item in invalid["output"]), invalid["output"]
+    assert [json.loads(item["arguments"])["agent_id"] for item in calls] == ["agent-a-pgate", "denied-model"]
+    for call in calls:
+        receipt = next(item for item in invalid["output"] if item.get("type") == "function_call_output"
+                       and item.get("call_id") == call["call_id"])
+        assert "Invalid parallel assignment 2" in str(receipt["output"]), receipt
     run("BACKGROUND_MIXED")
     previous = gate.api(filter_url)
     gate.api(filter_url + "/update", {**previous, "max_parallel_tasks": 0})
@@ -566,27 +922,8 @@ def legacy_chat(token):
             time.sleep(0.25)
         binding = child["meta"]["lite_background"]
         assert binding.get("outcome"), binding
-        install_approval_tool()
-        gate.api(path + "/params", {"tool_approval_mode": "ask"}, token=token, method="PATCH")
-        parent, uid, aid = binding["reply_id"], str(uuid4()), str(uuid4())
-        question = "BACKGROUND_APPROVAL_PROBE legacy"
-        gate.api("/api/chat/completions", {
-            "model": service, "chat_id": child_id, "parent_id": parent, "id": aid,
-            "session_id": "legacy-" + aid, "stream": True, "params": {"tool_approval_mode": "ask"},
-            "messages": [{"role": "user", "content": question}],
-            "user_message": {"id": uid, "parentId": parent, "childrenIds": [aid], "role": "user",
-                             "content": question, "models": [service], "timestamp": int(time.time())},
-        }, token=token)
-        for _ in range(120):
-            reply = gate.api(path, token=token)["chat"]["history"]["messages"][aid]
-            pending = next((item for item in reply.get("output") or []
-                            if item.get("name") == "approval_probe" and item["status"] == "pending"), None)
-            if pending or reply.get("done"):
-                break
-            time.sleep(0.25)
-        assert pending, reply
-        return {"native": True, "child_id": child_id, "binding": binding, "reply_id": aid,
-                "call_id": pending["call_id"], "parent": run["chat_id"]}
+        return {"native": True, "child_id": child_id, "binding": binding,
+                "reply_id": binding["reply_id"], "parent": run["chat_id"]}
     run = product.start("parallel product own answer")
     report = product.finish(run)
     assert not report["message"].get("error") and len(report["children"]) == 4, report
@@ -597,21 +934,14 @@ def legacy_chat(token):
 
 def verify_legacy_chat(token, legacy):
     if legacy.get("native"):
-        child_id, reply_id, call_id = (legacy[key] for key in ("child_id", "reply_id", "call_id"))
+        child_id, reply_id = legacy["child_id"], legacy["reply_id"]
         children = gate.api(f"/api/v1/chats/{legacy['parent']}/children", token=token)
         assert [child["id"] for child in children] == [child_id], children
-        path = f"/api/v1/chats/{child_id}"
-        child = gate.api(path, token=token)
+        child = gate.api(f"/api/v1/chats/{child_id}", token=token)
         assert child["meta"]["lite_background"] == legacy["binding"]
-        gate.api(f"{path}/messages/{reply_id}/resolve", {"call_id": call_id, "action": "approve"}, token=token)
-        for _ in range(120):
-            reply = gate.api(path, token=token)["chat"]["history"]["messages"][reply_id]
-            if reply.get("done"):
-                break
-            time.sleep(0.25)
-        assert reply.get("content") == "Approval decision recorded.", reply
-        assert any(item.get("call_id") == call_id and item["status"] == "completed" for item in reply["output"])
-        print("The original native child link reopened and its saved Allow resumed after replacing both exports")
+        reply = child["chat"]["history"]["messages"][reply_id]
+        assert reply["done"] and reply["content"], reply
+        print("The original native child link reopened after replacing both exports")
         return
     run, sources = legacy["run"], legacy["sources"]
     parent = gate.api("/api/v1/chats/" + run["chat_id"], token=token)
@@ -649,10 +979,11 @@ def main():
     gate.api("/api/chat/completions", direct, token=token)
     before, after = Path("/tmp/lhr-parallel-gate/background-direct.jsonl").read_text().splitlines()
     assert before == after, (before, after)
-    gate.api("/api/v1/configs/import", {"config": {"chat.tool_permissions.enable": True}})
-    for decision in ("approve", "reject", "revoke"):
-        verify_sequential_approval(token, service, user["id"], decision)
-    gate.api("/api/v1/configs/import", {"config": {"chat.tool_permissions.enable": False}})
+    if os.environ.get("LHR_APPROVAL_COMPAT"):
+        gate.api("/api/v1/configs/import", {"config": {"chat.tool_permissions.enable": True}})
+        for decision in ("approve", "reject", "revoke"):
+            verify_sequential_approval(token, service, user["id"], decision)
+        gate.api("/api/v1/configs/import", {"config": {"chat.tool_permissions.enable": False}})
 
     ordinary = product.finish(product.start("general question"))["message"]
     assert ordinary["content"] == "General answer after parallel work", ordinary
@@ -699,11 +1030,11 @@ def main():
     for child in children:
         for _ in range(120):
             saved = gate.api("/api/v1/chats/" + child["id"], token=token)
-            if (saved["meta"].get("lite_background") or {}).get("outcome"):
+            if (saved["meta"].get("lite_background", {}).get("value") or {}).get("outcome"):
                 break
             time.sleep(0.25)
         assert saved["chat"]["models"] == [service], saved["chat"]["models"]
-        binding = saved["meta"]["lite_background"]
+        binding = saved["meta"]["lite_background"]["value"]
         if binding["agent_id"] == "agent-a-pgate":
             child_a = child["id"]
         assert child["title"].startswith(next(model["name"] for model in models if model["id"] == binding["agent_id"]))
@@ -745,7 +1076,6 @@ def main():
     assert inlets and inlets == attempts, (inlets, attempts)
     print(f"Agent inlet ran once for each of {len(attempts)} provider attempts")
     if os.environ.get("LHR_BACKGROUND_GATE_CONTAINER"):
-        install_approval_tool()
         gate.private_json(Path("background-browser.json"), {"token": token, "chat_id": run["chat_id"]})
         return
     overflow = product.start("parallel overflow C")
@@ -762,7 +1092,13 @@ def main():
     print("Final context overflow failed before executing the presentation tool")
     verify_result_packets(token)
     verify_selected_image(token)
+    verify_tool_artifact(token)
+    verify_full_tool_search(token, filter_url)
+    verify_provider_reasoning(token)
     verify_delivery_recovery(token)
+    verify_accepted_delivery_recovery(token)
+    verify_c_attempt_guards(token)
+    verify_c_action_recovery(token)
     verify_switched_branch(token)
     verify_late_reports(token)
     print("Late, out-of-order reports did not hand off a later user request")
@@ -772,12 +1108,11 @@ def main():
     print("A second rejected generation prevented a final handoff")
     verify_dispatch_controls(service, token, filter_url)
     print("Invalid mixed batches, the configured limit, missing Filter, and native capacity were enforced")
-    verify_approval(child_a, service, token, user["id"])
-    print("Private child tool resumed on a separate Allow request; Deny had no side effect")
+    if os.environ.get("LHR_APPROVAL_COMPAT"):
+        verify_approval(child_a, service, token, user["id"])
+        verify_parent_approval(token)
     if os.environ.get("LHR_MCP_TRACE"):
         verify_mcp_cleanup(token)
-    verify_parent_approval(token)
-    print("Parent delegate_task respected Allow, Deny, and access revocation")
 
 
 if __name__ == "__main__":

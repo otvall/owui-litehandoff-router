@@ -3,13 +3,13 @@
 import inspect
 
 
-async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None, intercept=None, observe=None):
+async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None, intercept=None, observe=None, execute=None):
     function = tool["callable"]
     original = getattr(function, "__function__", function)
     extra = getattr(function, "__extra_params__", None)
     signature = inspect.signature(original)
     pinned = {key: value for key, value in (pinned or {}).items() if key in signature.parameters}
-    if (check is None and resolve is None and intercept is None and not pinned
+    if (check is None and resolve is None and intercept is None and execute is None and not pinned
             and (messages is None or "__messages__" not in signature.parameters)):
         return tool
 
@@ -30,8 +30,13 @@ async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, re
             arguments = signature.bind_partial(*args, **kwargs).arguments
             overrides = await resolve(arguments)
             kwargs.update({key: value for key, value in overrides.items() if key in signature.parameters})
-        result = original(*args, **kwargs)
-        return await result if inspect.isawaitable(result) else result
+        async def run():
+            result = original(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
+        if execute is not None:
+            return await execute(signature.bind_partial(*args, **kwargs).arguments, run)
+        return await run()
 
     async def protected(*args, **kwargs):
         if observe is None:

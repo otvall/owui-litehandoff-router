@@ -28,6 +28,10 @@ async function main() {
         await page.getByText('lhr-parallel', { exact: true }).last().waitFor();
         console.log('The ordinary selector exposed the public Router card');
         await page.goto(base + '/c/' + chatId);
+        await page.getByText('Передача: agent-c-pgate', { exact: true }).first().waitFor();
+        await page.getByText(/Explored .*make_presentation/).filter({ visible: true }).first().click();
+        await page.getByText(/View Result from make_presentation/).filter({ visible: true }).first().waitFor();
+        console.log('The stock chat displayed the handoff status and C Tool card');
         const status = page.getByRole('button', { name: 'Status', exact: true });
         await status.click();
         await page.getByText('Threads', { exact: true }).waitFor();
@@ -46,13 +50,13 @@ async function main() {
         await page.locator('[data-visualization-call]').frameLocator('iframe').locator('canvas#forecast').waitFor();
         console.log('Threads opened an agent-named tab and the saved chart reappeared after reload');
 
-        const start = async (question, approvalMode = 'full') => {
+        const start = async question => {
             const userId = randomUUID();
             const id = randomUUID();
             const model = 'lhr-parallel';
             const response = await context.request.post(base + '/api/chat/completions', { headers, data: {
                 model, id, parent_id: null, stream: true, session_id: randomUUID(), tools: [],
-                params: { tool_approval_mode: approvalMode },
+                params: { tool_approval_mode: 'full' },
                 messages: [{ role: 'user', content: question }],
                 user_message: { id: userId, parentId: null, childrenIds: [id], role: 'user',
                     content: question, models: [model], timestamp: Math.floor(Date.now() / 1000) },
@@ -91,32 +95,6 @@ async function main() {
         await waitForChild(childStop, row => row.id === stopping.id && row.status === 'done');
         console.log('OWUI sent Stop for the parent generation and a separate Stop for an active child');
 
-        const awaiting = await start('BACKGROUND_PARENT_APPROVAL browser-wait ' + randomUUID(), 'ask');
-        await page.goto(base + '/c/' + awaiting);
-        const allow = page.getByText('Allow', { exact: true }).first();
-        await allow.waitFor();
-        await page.reload();
-        const [approved] = await Promise.all([
-            page.waitForResponse(response => response.url().includes('/chats/' + awaiting)
-                && response.url().endsWith('/resolve')),
-            allow.click(),
-        ]);
-        assert(approved.ok());
-        console.log('The native Allow action survived a reload and resumed delegation');
-        const waiting = await waitForChild(awaiting, row => row.status === 'waiting');
-        await page.goto(base + '/c/' + awaiting);
-        await status.click();
-        const waitingChild = menu.getByText(waiting.title, { exact: true });
-        await waitingChild.waitFor({ timeout: 10000 });
-        const waitingIndicator = waitingChild.locator('xpath=..').locator('[aria-label]').first();
-        await waitingIndicator.waitFor({ timeout: 10000 });
-        assert.match(await waitingIndicator.getAttribute('aria-label'), /waiting/i);
-        await waitingChild.click();
-        await page.getByRole('tab', { name: /agent-a-pgate/ }).waitFor();
-        await page.goto(base + '/c/' + waiting.id);
-        await page.getByText('Allow', { exact: true }).first().click();
-        await page.getByText('Approval decision recorded.', { exact: true }).first().waitFor();
-        console.log('Threads exposed a waiting child and Allow resumed its original call');
     } finally {
         await browser.close();
     }

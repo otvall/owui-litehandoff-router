@@ -157,6 +157,30 @@ class NativeParallelTest(unittest.IsolatedAsyncioTestCase):
         finally:
             released.set()
 
+    async def test_background_records_survive_a_fresh_adapter_and_reject_a_chat_copy(self):
+        from open_webui.models.chats import ChatForm, Chats
+        from open_webui.models.users import Users
+        from lite_handoff_router.background_storage import CALLS
+
+        user_id, chat_id, copy_id, reply_id = (str(uuid4()) for _ in range(4))
+        user = await Users.insert_new_user(user_id, "Background owner", user_id + "@example.test", role="user")
+        form = ChatForm(chat={"history": {"currentId": reply_id, "messages": {reply_id: {
+            "id": reply_id, "role": "assistant", "content": "", "done": False,
+        }}}})
+        await Chats.insert_new_chat(chat_id, user.id, form)
+        call = {"id": "call-original", "name": "delegate_task", "generation": 1,
+                "arguments": {"agent_id": "worker", "task": "Synthetic probe"}}
+        await OWUIAdapter().attest_background_calls(user, {
+            "chat_id": chat_id, "message_id": reply_id, "generation": 1, "audit": [call],
+        })
+
+        reader = OWUIAdapter()
+        saved = await reader.child(chat_id, user)
+        self.assertEqual(reader.background_record(saved["meta"], CALLS, user.id, chat_id, reply_id), [call])
+        await Chats.insert_new_chat(copy_id, user.id, form, internal_meta=saved["meta"])
+        copied = await reader.child(copy_id, user)
+        self.assertIsNone(reader.background_record(copied["meta"], CALLS, user.id, copy_id, reply_id))
+
     async def test_saved_legacy_source_links_to_the_readable_child_without_generating(self):
         from open_webui.models.chats import ChatForm, Chats
         from open_webui.models.users import Users
@@ -191,5 +215,9 @@ class NativeParallelTest(unittest.IsolatedAsyncioTestCase):
         linked_id = parent_message["sources"][0]["source"]["url"].removeprefix("/c/")
         self.assertIn(linked_id, await adapter.children(parent, user))
         self.assertEqual((await adapter.child_message(linked_id, child_reply, user))["content"], "Saved child response")
+        outsider_id = str(uuid4())
+        outsider = await Users.insert_new_user(
+            outsider_id, "Other reader", outsider_id + "@example.test", role="user")
+        self.assertIsNone(await adapter.child_message(linked_id, child_reply, outsider))
         for chat_id in (parent, linked_id):
             self.assertFalse(await list_task_ids_by_item_id(None, chat_id))

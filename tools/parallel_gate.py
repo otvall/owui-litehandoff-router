@@ -87,6 +87,8 @@ class Tools:
 
     async def profile_finish(self, __request__, __user__: dict, __messages__: list, __metadata__: dict, __event_emitter__=None) -> str:
         assert 'LOOKUP_LETTER_COMPLETE' in str(__messages__)
+        if 'LETTER' == 'A' and 'BACKGROUND_TOOL_ARTIFACT' in str(__messages__):
+            return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0bgAAAAASUVORK5CYII='
         from fastapi import UploadFile
         from open_webui.models.users import UserModel
         from open_webui.routers.files import upload_file_handler

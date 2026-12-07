@@ -86,17 +86,20 @@ def routing_completion_status(event):
     return None
 
 
-def observe_response(response, state, executor, *, on_usage=None, on_finish=None):
+def observe_response(response, state, executor, *, on_usage=None, on_finish=None, observe_text=False, reasoning_model=None):
     state["generation"] = state.get("generation", 0) + 1
     generation = state["generation"]
     calls = {}
     finished = False
     usage = None
     routing_status = None
+    visible_text = []
+    reasoning_text = []
+    reasoning_items = {}
 
     def event(data):
         nonlocal usage, routing_status
-        if on_finish:
+        if on_finish or observe_text:
             routing_status = routing_completion_status(data) or routing_status
         if on_usage:
             reported = data.get("usage")
@@ -104,6 +107,36 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 reported = (data.get("response") or {}).get("usage")
             if isinstance(reported, dict) and reported:
                 usage = reported
+        if observe_text:
+            for choice in data.get("choices") or ():
+                if choice.get("index", 0) == 0:
+                    content = (choice.get("delta") or choice.get("message") or {}).get("content")
+                    if isinstance(content, str):
+                        visible_text.append(content)
+            if data.get("type") == "response.output_text.delta" and isinstance(data.get("delta"), str):
+                visible_text.append(data["delta"])
+            if data.get("type") == "response.completed" and not visible_text:
+                visible_text.extend(
+                    part["text"] for item in (data.get("response") or {}).get("output") or ()
+                    if item.get("type") == "message" for part in item.get("content") or ()
+                    if part.get("type") == "output_text" and isinstance(part.get("text"), str)
+                )
+        if reasoning_model:
+            for choice in data.get("choices") or ():
+                if choice.get("index", 0) != 0:
+                    continue
+                message = choice.get("delta") or choice.get("message") or {}
+                text = next((message[key] for key in ("reasoning_content", "reasoning", "thinking")
+                             if isinstance(message.get(key), str) and message[key]), None)
+                if text:
+                    reasoning_text.append(text)
+            item = data.get("item") or {}
+            items = ((data.get("response") or {}).get("output") or ()
+                     if data.get("type") == "response.completed" else
+                     (item,) if data.get("type") == "response.output_item.done" else ())
+            for item in items:
+                if item.get("type") == "reasoning" and item.get("id"):
+                    reasoning_items[item["id"]] = deepcopy(item)
         if finished:
             return
         for choice in data.get("choices", []):
@@ -145,11 +178,23 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
             state.setdefault("audit", []).append({**call, "arguments": arguments,
                 "generation": generation, "executor": deepcopy(executor)})
 
+    def save_observed_content():
+        if reasoning_model and calls and (reasoning_text or reasoning_items):
+            state.setdefault("provider_reasoning", {})[generation] = {
+                "executor": deepcopy(executor), "model": reasoning_model,
+                "text": "".join(reasoning_text), "items": list(reasoning_items.values()),
+            }
+        if observe_text:
+            observed = state.setdefault("observed_background_reply", {"text": ""})
+            observed["text"] += "".join(visible_text)
+            observed["status"] = routing_status or "incomplete"
+
     if isinstance(response, dict):
         event(response)
         for ordinal, item in enumerate(response.get("output") or []):
             event({"output_index": ordinal, "item": item})
         finish()
+        save_observed_content()
         return response
     if not hasattr(response, "body_iterator"):
         return response
@@ -180,6 +225,7 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 consume(line)
         finally:
             finish()
+            save_observed_content()
             if hasattr(original, "aclose"):
                 await original.aclose()
             if on_usage:

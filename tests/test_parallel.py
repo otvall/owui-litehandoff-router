@@ -105,7 +105,10 @@ class ParallelExecutionTest(unittest.IsolatedAsyncioTestCase):
         self.adapter.file.side_effect = ValueError("File unavailable")
         packet = await downstream_data(self.adapter, self.user, self.metadata, self.state)
         self.assertIn("FORECAST A", packet["content"])
-        self.assertNotIn("artifact", packet["content"])
+        self.assertNotIn('"id": "artifact"', packet["content"])
+        self.assertIn("required background artifacts are unavailable", packet["content"])
+        with self.assertRaisesRegex(ValueError, "required background artifact"):
+            await downstream_data(self.adapter, self.user, self.metadata, self.state, target="c")
         self.assertEqual(self.metadata["files"], [{"id": "input"}])
 
     async def test_only_configured_router_exposes_dispatch_and_final_agent_receives_original_context(self):

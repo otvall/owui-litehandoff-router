@@ -376,7 +376,8 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         calls = [{"id": call_id, "name": "delegate_task", "arguments": {"agent_id": agent}}
                  for call_id, agent in assignments]
         await Chats.insert_new_chat(parent, self.one.id, ChatForm(chat={"title": "Terminal native parent"}),
-                                    internal_meta={"lite_background_calls": {message: calls}})
+                                    internal_meta={"lite_background_calls": {message: self.adapter.seal_background(
+                                        "lite_background_calls", self.one.id, parent, message, calls)}})
         seen=[]
         async def transport(**kwargs):
             seen.append(kwargs)

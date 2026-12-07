@@ -30,6 +30,12 @@ PRESENTATION_TOOL = '''class Tools:
         assert len(values) in (2, 4) and all(len(v['result'])>3000 for v in values)
         assert {f['id'] for v in values for f in v['files']} <= {f.get('id') for f in __files__}
         assert 'PGATE_C_PROMPT' in str(__messages__) and 'OWN_WORKING_A' not in str(__messages__)
+        question = next(m['content'] for m in reversed(__messages__) if m['role'] == 'user')
+        with Path('/tmp/lhr-parallel-gate/presentation-actions.log').open('a') as log:
+            log.write(question + '\\n')
+        if 'BACKGROUND_C_ACTION_UNKNOWN' in question:
+            import asyncio
+            await asyncio.Event().wait()
         document = '<!doctype html><meta charset="utf-8"><title>Forecast presentation</title>'
         for v in values:
             document += '<section><h1>'+escape(v['agent_id'])+'</h1><p>'+escape(v['result'])+'</p></section>'
@@ -38,7 +44,11 @@ PRESENTATION_TOOL = '''class Tools:
             for artifact in value['files']:
                 source = await get_file_by_id(artifact['id'], user=user, db=None)
                 source = source.model_dump() if hasattr(source, 'model_dump') else source
-                assert b',42' in Path(Storage.get_file(source['path'])).read_bytes()
+                contents = Path(Storage.get_file(source['path'])).read_bytes()
+                if artifact['type'] == 'image':
+                    assert contents.startswith(bytes.fromhex('89504e470d0a1a0a'))
+                else:
+                    assert b',42' in contents
         row = await upload_file_handler(__request__, file=UploadFile(file=BytesIO(document.encode()),filename='presentation.html'),
                                         metadata={}, process=False, process_in_background=False, user=user)
         row = row.model_dump() if hasattr(row, 'model_dump') else row

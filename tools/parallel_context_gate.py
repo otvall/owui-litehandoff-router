@@ -1,88 +1,64 @@
-"""Verify native context over HTTP using the disposable product gate."""
+"""Verify current exports with stock memory and provider-side wire assertions."""
 
 import json
 from pathlib import Path
 
 import parallel_acceptance as product
 import parallel_gate as gate
-
-
-PROBE = '''
-PreviousPreparation = Filter
-class Filter(PreviousPreparation):
-    async def inlet(self, body: dict, __request__, __user__: dict, __metadata__: dict = None):
-        from open_webui.utils import middleware
-        async def recall(request, messages, user, model=None, *, sent=None):
-            chat_id = request.state.metadata["chat_id"]
-            return f"MIGRATION_MEMORY actor={user.id} chat={chat_id}"
-        middleware.recall_memories = recall
-        return await super().inlet(body, __request__, __user__, __metadata__)
-'''
-
-MEASURE = r'''
-previous_complete = OWUIAdapter.complete
-async def capture_request(self, request, body, user):
-    import json
-    from pathlib import Path
-    payload = {"chat": body["metadata"]["chat_id"], "model": body["model"],
-               "messages": body["messages"], "tools": [t["function"]["name"] for t in body.get("tools", [])]}
-    with Path("/tmp/lhr-parallel-gate/native-context.jsonl").open("a") as output:
-        output.write(json.dumps(payload) + "\n")
-    return await previous_complete(self, request, body, user)
-OWUIAdapter.complete = capture_request
-'''
+from parallel_background_smoke import wait_for_parent_text
 
 
 def check():
     assert gate.ROOT == Path("/tmp/lhr-parallel-gate")
     assert gate.api("/api/version")["version"] == "0.13.5"
-    config = gate.api("/api/v1/configs/export")
+    product.install(agent_test_filters=False)
     valves_path = "/api/v1/functions/id/lhr_parallel_preparation/valves"
-    valves = gate.api(valves_path)
-    originals = {}
-    try:
-        for identifier, fixture in (("lhr_parallel_preparation", PROBE), ("lhr_parallel_pipe", MEASURE)):
-            path = f"/api/v1/functions/id/{identifier}"
-            originals[path] = gate.api(path)
-            gate.api(path + "/update", {**originals[path], "content": originals[path]["content"] + fixture})
-        gate.api("/api/v1/configs/import", {"config": {
-            "memories.enable": True, "memories.system_context.enable": True,
-        }})
-        gate.api(valves_path + "/update", {**valves, "tool_result_history_limit": 0})
-        state = json.loads(gate.STATE.read_text())
-        handoff = product.finish(product.start("handoff a with native memory", features={"memory": True}))
-        parallel = product.finish(product.start("parallel product with native memory retry context", user_key="user2",
-                                                 features={"memory": True}))
-        assert "FORECAST_A" in handoff["message"]["content"] and not handoff["message"].get("error")
-        product.verify(parallel)
-        payloads = [json.loads(line) for line in (gate.ROOT / "native-context.jsonl").read_text().splitlines()]
-        for report, model in ((handoff, "agent-a-pgate"), (parallel, "agent-c-pgate")):
-            actor = state[report["user_key"]]["id"]
-            marker = f"MIGRATION_MEMORY actor={actor} chat={report['chat_id']}"
-            calls = [row for row in payloads if row["chat"] == report["chat_id"] and row["model"] == model]
-            assert calls and all(marker in str(row["messages"]) for row in calls), calls
-            assert all("recall_memories" not in row["tools"] for row in calls), calls
-        children = set(parallel["children"])
-        worker_calls = [row for row in payloads if row["chat"] in children]
-        assert {row["chat"] for row in worker_calls} == children
-        assert all("MIGRATION_MEMORY" not in str(row["messages"]) for row in worker_calls)
-        tool_only = [message for row in payloads for message in row["messages"]
-                     if message.get("role") == "assistant" and message.get("tool_calls")]
-        assert tool_only, "No tool-only assistant messages reached the local provider boundary"
-        output = parallel["message"]["output"]
-        presentation_id = next(item["call_id"] for item in output
-                               if item.get("name") == "make_presentation")
-        full_result = next(item["output"] for item in output if item.get("type") == "function_call_output"
-                           and item["call_id"] == presentation_id)
-        assert sum(len(part.get("text", "")) for part in full_result) > 10000
-        assert (gate.ROOT / "context-retry-observed").exists()
-        assert (gate.ROOT / "tool-only-null-observed").exists()
-        print("HTTP context gate verified actor memory, worker isolation, content:null and large-result retry")
-    finally:
-        for path, original in originals.items():
-            gate.api(path + "/update", original)
-        gate.api(valves_path + "/update", valves)
-        gate.api("/api/v1/configs/import", {"config": config})
+    gate.api(valves_path + "/update", {**gate.api(valves_path), "tool_result_history_limit": 0})
+    config = gate.api("/api/v1/configs/export")
+    permissions = config.get("user.permissions") or {}
+    gate.api("/api/v1/configs/import", {"config": {
+        "memories.enable": True, "memories.system_context.enable": True,
+        "user.permissions": {**permissions, "features": {**(permissions.get("features") or {}), "memories": True}},
+    }})
+    state = json.loads(gate.STATE.read_text())
+    for key in ("user", "user2"):
+        token = state[key]["token"]
+        gate.api("/api/v1/memories/add", {"content": f"CONTEXT_MEMORY_{key.upper()} is my preferred forecast label."},
+                 token=token)
+    ordinary = product.finish(product.start("handoff a CONTEXT_GATE with native memory", user_key="user2", features={"memory": True}))
+    assert ordinary["message"]["content"].startswith("FORECAST_A:"), ordinary["message"].get("error")
+
+    group = product.start("BACKGROUND_TWO CONTEXT_GATE with native memory retry context",
+                          features={"memory": True})
+    history = wait_for_parent_text(group, state["user"]["token"], "Presentation ready from both complete forecasts.")
+    reply = next(m for m in history if m.get("content") == "Presentation ready from both complete forecasts.")
+    assert len(gate.children(group["chat_id"])) == 2
+    presentation_id = next(item["call_id"] for item in reply["output"] if item.get("name") == "make_presentation")
+    full = next(item["output"] for item in reply["output"]
+                if item.get("type") == "function_call_output" and item["call_id"] == presentation_id)
+    assert sum(len(part.get("text", "")) for part in full) > 10000
+
+    rows = [json.loads(line) for line in (gate.ROOT / "context-provider-wire.jsonl").read_text().splitlines()]
+    normal_a = [row for row in rows if row["model"] == "pgate-a" and ordinary["message_id"] in str(row["messages"])]
+    assert normal_a and any("CONTEXT_MEMORY_USER2 " in str(row["messages"]) for row in normal_a)
+    assert not any("CONTEXT_MEMORY_USER " in str(row["messages"]) for row in normal_a)
+    workers = [row for row in rows if row["model"] in ("pgate-a", "pgate-b") and group["message_id"] in str(row["messages"])]
+    assert {row["model"] for row in workers} == {"pgate-a", "pgate-b"}
+    assert not any("CONTEXT_MEMORY_" in str(row["messages"]) for row in workers)
+
+    c_replies = [row["messages"] for row in rows if row["model"] == "pgate-c"
+                 and any(m.get("tool_call_id") == presentation_id for m in row["messages"])]
+    assert len(c_replies) >= 2, len(c_replies)
+    contents = []
+    for messages in c_replies:
+        assistant = next(m for m in messages if any(c["id"] == presentation_id for c in m.get("tool_calls") or []))
+        assert assistant["role"] == "assistant" and "content" in assistant and assistant["content"] is None, assistant
+        result = next(m for m in messages if m.get("tool_call_id") == presentation_id)
+        assert messages.index(assistant) < messages.index(result)
+        contents.append(result["content"])
+    assert len(contents[0]) > 10000 and "Tool result shortened" in contents[-1]
+    print("Current exports through the selected provider: native actor memory, isolated workers, content:null, "
+          "matching C Tool ID, overflow retry, and full result in the chat")
 
 
 if __name__ == "__main__":
