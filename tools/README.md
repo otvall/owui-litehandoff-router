@@ -1,13 +1,53 @@
-Build the two independent Functions for Open WebUI 0.13.3 with
+Build the two independent Functions for Open WebUI 0.13.5 with
 `python3 tools/build_functions.py`. Historical HTTP/browser reports in
 `docs/acceptance.md` describe their original releases; they do not establish
-0.13.3 acceptance. See `docs/owui-0133-context-validation.md` for the 0.13.3 results.
+0.13.5 acceptance. See `docs/acceptance.md` for current results.
 
 The optional routing Skill author has its own build:
 `python3 tools/build_authoring_agent.py`. It produces a standalone Workspace
 Tool and two ZIP packages; do not install its Python file as a Function.
 See [setup and permissions](../docs/routing-author-agent.md) and
 [build and test contracts](../docs/development.md#комплект-автора-routing-skills).
+
+## Native harness in the 0.13.5 source image
+
+Mount the checkout read-only at `/lhr` in a disposable official
+`ghcr.io/open-webui/open-webui:v0.13.5-slim` container. Copy the build inputs
+inside the container because some native tests rebuild `dist/`.
+
+```sh
+docker exec -e PYTHONPATH=/app/backend lhr-upgrade-0135-acceptance sh -ec '
+  work=$(mktemp -d)
+  cp -R /lhr/src /lhr/tests /lhr/tools /lhr/docs /lhr/dist "$work/"
+  cd "$work"
+  python tools/run_native_tests.py --suite smoke --data-root "$work/data"
+'
+```
+
+The harness uses its own SQLite database. On the initial 0.13.5 run,
+`/api/version` returned `0.13.5` and both standalone Functions passed the
+import test. The existing terminal adapter failed to import
+`open_webui.utils.terminals`. The existing parallel adapter passed a third
+positional argument to `delegate()`, which accepts only two in 0.13.5.
+
+## Shared Open Terminal acceptance on 0.13.5
+
+Use fresh disposable OWUI and Open Terminal containers on the same isolated
+network. Copy `parallel_gate.py`, `shared_terminal_acceptance.py`,
+`shared_terminal_gate_provider.py`, and the rebuilt `dist/` directory into
+`/tmp/lhr-terminal-gate` inside the OWUI container. Sign in as the disposable
+administrator and place its token in `admin-token` with mode 0600. Start
+`python -m uvicorn shared_terminal_gate_provider:app --port 8770` from the
+fixture directory.
+
+Run `shared_terminal_acceptance.py setup` with
+`LHR_DISPOSABLE_INSTANCE=lhr-upgrade-0135`, `LHR_TERMINAL_URL` set to the
+isolated Open Terminal server, and `LHR_TERMINAL_KEY` set to its disposable key.
+Run the same script with `ordinary` and `group` to verify handoff, the
+shared machine, a worker with Terminal disabled, and the saved file result.
+Open the reported main and child chats in the test browser to verify their
+saved results. The setup command replaces provider and machine settings in
+the fixture instance.
 
 ## Selective terminal acceptance
 

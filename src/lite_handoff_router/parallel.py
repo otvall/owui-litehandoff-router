@@ -80,6 +80,8 @@ async def prepare_worker(adapter, request, body, metadata, user):
         raise ValueError("Invalid native child identity for parallel task")
     if entry.get("child") is not None:
         raise ValueError("Parallel execution ticket was already bound")
+    if entry.get("native_identity") and entry["native_identity"]["child"] != identity:
+        raise ValueError("Parallel ticket does not match the reserved child")
     history = child.get("chat", {}).get("history", {})
     if history.get("currentId") != identity[1]:
         raise ValueError("Parallel ticket does not match child message")
@@ -232,10 +234,11 @@ def worker_runtime(adapter, request, user, metadata, state, events):
             await adapter.model(request, entry["agent_id"], actor)
             await check_routing_skill(adapter, request, actor, state["router_id"], entry["registry_entry"])
             entry["files"] = [await adapter.file(f["id"], actor) for f in entry["files"]]
+            entry["native_identity"] = {}
             native_metadata = {"model_id": state["router_id"], "chat_id": state["chat_id"],
                 "message_id": state["message_id"], "session_id": metadata.get("session_id"),
                 "chat_context": {PARALLEL_TICKET: ticket, "params": deepcopy(metadata.get("params", {}))},
-                "files": deepcopy(entry["files"])}
+                "files": deepcopy(entry["files"]), "native_identity": entry["native_identity"]}
             native_result = await adapter.native_delegate(request, actor, native_metadata,
                                                           entry["native_task"], [f["id"] for f in entry["files"]])
             entry["result"] = await collect_result(adapter, actor, entry, native_result)
