@@ -1,4 +1,4 @@
-"""Native terminal integration contracts on unchanged OWUI 0.13.3."""
+"""Native terminal integration contracts on unchanged OWUI 0.13.5."""
 
 import asyncio
 from copy import deepcopy
@@ -15,7 +15,7 @@ class NativeTerminalMetadataTest(unittest.TestCase):
         from open_webui.models.models import ModelMeta
         from lite_handoff_router.terminals import terminal_binding
 
-        meta = ModelMeta(terminalId="internal-analysis", capabilities={"terminal": True})
+        meta = ModelMeta(machineId="internal-analysis", capabilities={"terminal": True})
         saved = ModelMeta(**meta.model_dump()).model_dump()
         self.assertEqual(terminal_binding({"info": {"meta": saved}}), "internal-analysis")
         saved["capabilities"]["terminal"] = False
@@ -54,21 +54,21 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.data={"id":self.identifier,"url":self.connection["url"],"specs":[
             {"name":n,"description":"Terminal operation","parameters":{"type":"object","properties":{}}}
             for n in ("run_command","read_file","display_file","read_user_terminal","send_user_terminal_input")]}
-        self.previous=await Config.get("terminal_server.connections",[])
-        await Config.upsert({"terminal_server.connections":[self.connection]})
-        self.patches=[patch("open_webui.utils.tools.get_terminal_servers",AsyncMock(side_effect=lambda r:[self.data])),
-                      patch("open_webui.utils.tools.get_terminal_cwd",AsyncMock(return_value="/workspace")),
-                      patch("open_webui.utils.tools.get_terminal_system_prompt",AsyncMock(return_value="TERMINAL_GUIDE"))]
+        self.previous=await Config.get("machines.connections",[])
+        await Config.upsert({"machines.connections":[self.connection]})
+        self.patches=[patch("open_webui.utils.tools.get_machines",AsyncMock(side_effect=lambda r:[self.data])),
+                      patch("open_webui.utils.tools.get_machine_cwd",AsyncMock(return_value="/workspace")),
+                      patch("open_webui.utils.tools.get_machine_system_prompt",AsyncMock(return_value="TERMINAL_GUIDE"))]
         for p in self.patches: p.start()
 
     async def asyncTearDown(self):
         from open_webui.models.config import Config
         for p in reversed(self.patches): p.stop()
-        await Config.upsert({"terminal_server.connections":self.previous})
+        await Config.upsert({"machines.connections":self.previous})
 
     async def save(self):
         from open_webui.models.config import Config
-        await Config.upsert({"terminal_server.connections":[self.connection]})
+        await Config.upsert({"machines.connections":[self.connection]})
 
     async def load(self,actor=None,request=None,chat_id=None):
         actor=actor or self.one
@@ -90,7 +90,7 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(loaded),{"run_command","read_file","display_file"})
         self.assertEqual(prompt,"TERMINAL_GUIDE")
         self.assertIn("/workspace",loaded["run_command"]["spec"]["description"])
-        self.assertEqual(loaded["run_command"]["tool_id"],"terminal:"+self.identifier)
+        self.assertEqual(loaded["run_command"]["tool_id"],"machine:"+self.identifier)
         self.assertEqual(loaded["run_command"]["type"],"terminal")
         self.assertEqual(set(loaded["display_file"]["spec"]["parameters"]["properties"]),
                          {"path", "page", "inline"})
@@ -106,34 +106,27 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         from open_webui.models.config import Config
         from open_webui.utils import tools
 
-        with patch.object(tools,"get_terminal_servers",AsyncMock(return_value=[])):
+        with patch.object(tools,"get_machines",AsyncMock(return_value=[])):
             with self.assertRaisesRegex(ValueError,"no available"):
                 await self.load()
         self.data["specs"]=[s for s in self.data["specs"] if s["name"].endswith("user_terminal")]
         with self.assertRaisesRegex(ValueError,"no permitted"):
             await self.load()
-        self.connection.update(server_type="orchestrator",policy_id="fixture")
-        self.connection["config"]["contexts"]={"chat":False}
+        self.connection["server_type"] = "orchestrator"
         await self.save()
-        with self.assertRaisesRegex(ValueError,"chat context"):
+        with self.assertRaisesRegex(ValueError, "Select a machine template"):
             await self.load()
-        self.connection["config"]["contexts"]={"chat":{"context_id":"chat_id"}}
-        await self.save()
-        with self.assertRaisesRegex(ValueError,"saved chat"):
-            await self.load(chat_id="local:temporary")
-        await Config.upsert({"terminal_server.connections":[]})
+        await Config.upsert({"machines.connections":[]})
         with self.assertRaisesRegex(ValueError,"unavailable"):
             await self.load()
 
     async def test_actor_credentials_context_and_native_file_result(self):
         from starlette.requests import Request
         from open_webui.utils import tools
-        from open_webui.utils.middleware import build_terminal_file_tool_result
+        from open_webui.utils.middleware import build_machine_file_tool_result
 
-        self.connection.update(server_type="orchestrator",policy_id="fixture")
-        self.connection["config"]["contexts"]={"chat":{"context_id":"chat_id"}}
         self.connection["forward_cookies"]=True
-        self.connection["headers"]={"x-user-id":"forged","X-Session-Id":"forged","X-Terminal-Context-Id":"forged"}
+        self.connection["headers"]={"x-user-id":"forged","X-Session-Id":"forged","X-Terminal-Context-Id":"forged","x-machine-context-id":"forged"}
         seen=[]
         async def transport(**kwargs):
             seen.append(kwargs)
@@ -148,13 +141,14 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
                 loaded,_=await self.load(actor,request,chat_id)
                 await loaded["run_command"]["callable"](command="marker")
                 result=await loaded["display_file"]["callable"](path="/workspace/result.txt",page=2)
-                native_file=build_terminal_file_tool_result("display_file",{},result,loaded["display_file"],{"chat_id":chat_id})
-                self.assertEqual(native_file["terminal_id"],self.identifier)
+                native_file=build_machine_file_tool_result("display_file",{},result,loaded["display_file"],{"chat_id":chat_id})
+                self.assertEqual(native_file["machine_id"],self.identifier)
                 self.assertEqual(native_file["source"],"open_terminal")
                 calls=[c for c in seen if c["headers"]["X-User-Id"]==actor.id][-2:]
                 for call in calls:
                     self.assertEqual(call["headers"]["X-Session-Id"],chat_id)
-                    self.assertEqual(call["headers"]["X-Terminal-Context-Id"],"chat:"+chat_id)
+                    self.assertNotIn("X-Terminal-Context-Id",call["headers"])
+                    self.assertNotIn("x-machine-context-id",call["headers"])
                     self.assertEqual(call["cookies"],{"fixture":actor.id})
                     expected={"bearer":"Bearer server-key","session":"Bearer session-"+actor.id,
                               "system_oauth":"Bearer oauth-"+actor.id,"none":None}[auth]
@@ -255,77 +249,55 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(transport_mock.await_count,1)
             self.assertEqual(await self.adapter.terminal_access(self.request,self.identifier,self.owner),self.connection)
 
-    async def test_native_worker_binding_uses_child_chat_and_own_model(self):
-        from starlette.requests import Request
-        from open_webui.models.chats import Chats,ChatForm
-        from open_webui.models.models import Models,ModelForm
-        from open_webui.models.skills import Skills,SkillForm
-        from open_webui.models.access_grants import AccessGrants
-        from open_webui.models.config import Config
+    async def test_cancel_during_terminal_discovery_does_not_dispatch(self):
         from open_webui.utils import tools
-        from lite_handoff_router.parallel import prepare_worker,run_registry,PARALLEL_TICKET
-        from lite_handoff_router.model_execution import prepare_model
-        from lite_handoff_router.runtime import begin,SCOPE_KEY
 
-        router,a,b,c=["terminal-"+uuid4().hex[:12] for _ in range(4)]
-        other=deepcopy(self.connection)
-        other["id"]+="-other"
-        await Config.upsert({"terminal_server.connections":[self.connection,other]})
-        async def model(identifier,binding=None):
-            meta={"lite_handoff":{"terminal_id":binding}} if binding else {}
-            row=await Models.insert_new_model(ModelForm(id=identifier,name=identifier,
-                params={"system":"MODEL_"+identifier},meta=meta),self.owner.id)
-            await AccessGrants.grant_access("model",identifier,"user",self.one.id,"read")
-            self.app.state.MODELS[identifier]={"id":identifier,"owned_by":"openai","info":row.model_dump()}
-        self.app.state.MODELS={}
-        await model(router)
-        await model(a,self.identifier)
-        await model(b,other["id"])
-        await model(c)
-        skill_id="terminal-route-"+uuid4().hex[:12]
-        await Skills.insert_new_skill(self.owner.id,SkillForm(id=skill_id,name=skill_id,
-            files=[{"path":"SKILL.md","content":"# Terminal agent routing"}]))
-        parent,message=str(uuid4()),str(uuid4())
-        await Chats.insert_new_chat(parent,self.one.id,ChatForm(chat={"title":"Terminal native parent"}))
-        seen=[]
-        async def transport(**kwargs):
-            seen.append(kwargs)
-            return ({"stdout":"done"},{})
-        async def worker(agent):
-            child,mid,ticket=str(uuid4()),str(uuid4()),uuid4().hex
-            await Chats.insert_new_chat(child,self.one.id,ChatForm(chat={"title":"Terminal child",
-                "history":{"currentId":mid,"messages":{}}}),internal_meta={"internal":True,"type":"subagent",
-                "parent_chat_id":parent,"parent_message_id":message})
-            request=Request({"type":"http","app":self.app,"headers":[]})
-            request.state.internal=True
-            request.state.chat_context={PARALLEL_TICKET:ticket}
-            run_registry(request)[ticket]={"user_id":self.one.id,"parent_chat_id":parent,"parent_message_id":message,
-                "router_id":router,"agent_id":agent,"registry_entry":{"skill_id":skill_id},
-                "files":[],"input":[{"role":"user","content":"Own task"}],"bound":AsyncMock()}
-            metadata={"chat_id":child,"message_id":mid,"terminal_id":"parent-selection"}
-            body={"model":router,"messages":[]}
+        _, _, (_, loaded) = await self.prepare_agent()
+        discovering = asyncio.Event()
+
+        async def discovery(request):
+            discovering.set()
             try:
-                self.assertTrue(await prepare_worker(self.adapter,request,body,metadata,self.one))
-                draft,loaded=await prepare_model(self.adapter,request,body,self.one,metadata,
-                    request.scope[SCOPE_KEY],"unused",{},target=agent)
-                if agent==c:
-                    self.assertNotIn("run_command",loaded)
-                    self.assertNotIn("terminal_id",draft["metadata"])
-                else:
-                    await loaded["run_command"]["callable"](command=agent)
-                return child
-            finally:
-                run_registry(request).pop(ticket,None)
-        servers=AsyncMock(return_value=[self.data,{**self.data,"id":other["id"]}])
-        with patch.object(tools,"get_terminal_servers",servers),patch.object(tools,"execute_tool_server",side_effect=transport):
-            children=await asyncio.gather(worker(a),worker(b),worker(c),worker(a))
-            self.assertEqual({s["headers"]["X-Session-Id"] for s in seen},{children[0],children[1],children[3]})
-            self.assertEqual(len(set(children)),4)
-            # Final handoff uses its own binding and the parent chat, independent of workers.
-            request=Request({"type":"http","app":self.app,"headers":[]})
-            metadata={"chat_id":parent,"message_id":message}
-            body={"model":router,"messages":[{"role":"user","content":"Finish"}]}
-            state=begin(request,body,metadata,self.one.id,{},[],[],[])
-            _,loaded=await prepare_model(self.adapter,request,body,self.one,metadata,state,"unused",{},target=b)
-            await loaded["run_command"]["callable"](command="final")
-            self.assertEqual(seen[-1]["headers"]["X-Session-Id"],parent)
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return [self.data]
+
+        with patch.object(tools, "get_machines", side_effect=discovery), \
+                patch.object(tools, "execute_tool_server", new_callable=AsyncMock) as transport:
+            call = asyncio.create_task(loaded["run_command"]["callable"](command="must-not-execute"))
+            await asyncio.wait_for(discovering.wait(), 2)
+            call.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await call
+            transport.assert_not_awaited()
+
+    async def test_chat_template_rejects_parent_instance_and_keeps_actor_on_main_chat(self):
+        from open_webui.models.chats import ChatForm, Chats
+        from open_webui.utils import machines, tools
+
+        self.connection["server_type"] = "orchestrator"
+        await self.save()
+        machine_id = machines.template_machine_id(self.identifier, "shared")
+        main, child = str(uuid4()), str(uuid4())
+        await Chats.insert_new_chat(main, self.one.id, ChatForm(chat={"machine_id": machine_id}))
+        await Chats.insert_new_chat(child, self.one.id, ChatForm(chat={}), internal_meta={
+            "internal": True, "type": "subagent", "parent_chat_id": main})
+        openapi = {"paths": {"/command": {"post": {"operationId": "run_command"}}}}
+        transport = AsyncMock(return_value=({"stdout": "ok"}, {}))
+        with patch.object(machines, "get_connection", AsyncMock(return_value=self.connection)), \
+                patch.object(machines, "has_connection_write_access", AsyncMock(return_value=True)), \
+                patch.object(machines, "server_request", AsyncMock(return_value={"data": {"scope": "chat"}})), \
+                patch.object(tools, "get_tool_server_data", AsyncMock(return_value=openapi)), \
+                patch.object(tools, "execute_tool_server", transport):
+            extra = {"__user__": self.one.model_dump(), "__metadata__": {"chat_id": main},
+                     "__model__": {"id": "agent"}}
+            loaded, _ = await self.adapter.terminal_tools(self.request, machine_id, self.owner, extra)
+            await loaded["run_command"]["callable"]()
+            headers = transport.call_args.kwargs["headers"]
+            self.assertEqual(headers["X-User-Id"], self.one.id)
+            self.assertEqual(headers["X-Terminal-Chat-Id"], main)
+            self.assertEqual(headers["X-Session-Id"], main)
+            extra["__metadata__"]["chat_id"] = child
+            with self.assertRaisesRegex(ValueError, "outside the current chat"):
+                await self.adapter.terminal_tools(self.request, machine_id, self.owner, extra)
+            self.assertEqual(transport.await_count, 1)

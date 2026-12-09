@@ -4,27 +4,10 @@ import copy
 import unittest
 from unittest.mock import patch
 
-import test_parallel_context as context
+import route_fixture as context
 
 
-class NativeContextTest(context.NativeParallelContextTest):
-    async def handle_child(self, request, form_data, user):
-        if not getattr(self, "child_native", False):
-            return await super().handle_child(request, form_data, user)
-        from open_webui.utils.middleware import hidden_tool_result
-        from open_webui.utils.misc import convert_output_to_messages
-        metadata = {"user_id": user.id, "chat_id": form_data["chat_id"], "message_id": form_data["id"],
-                    "session_id": form_data["session_id"], "params": form_data["params"],
-                    "files": form_data["files"], "internal": True, "features": {"memory": True}}
-        request.state.metadata = metadata
-        form_data["metadata"] = metadata
-        await self.preparation.inlet(form_data, request, user.model_dump(), metadata)
-        output = hidden_tool_result("recall_memories", "CHILD_NATIVE_MEMORY_" + metadata["chat_id"])
-        metadata["initial_output"] = output
-        form_data["messages"] += convert_output_to_messages(output, raw=True)
-        self.children.append(request)
-        await self.run_loop(request, form_data, user, metadata)
-
+class NativeContextTest(context.NativeRouteFixture):
     async def attest(self, name, content, actor=None):
         from open_webui.utils import middleware
         from open_webui.utils.misc import convert_output_to_messages
@@ -80,10 +63,6 @@ class NativeContextTest(context.NativeParallelContextTest):
         from open_webui.utils import chat, middleware
         from open_webui.utils.misc import convert_output_to_messages
 
-        self.final_handoff = True
-        self.child_native = True
-        self.assignments = [{"agent_id": self.agent, "task": "First independent task"},
-                            {"agent_id": self.agent, "task": "Second independent task"}]
         body, metadata = await self.parent("PARENT_REQUEST: use my current preferences")
         metadata["features"] = {"memory": True}
         output = middleware.hidden_tool_result("recall_memories", "NATIVE_CURRENT_USER_MEMORY")
@@ -95,21 +74,6 @@ class NativeContextTest(context.NativeParallelContextTest):
             await self.run_loop(self.request, body, self.user, metadata)
         destination = next(p for p in self.seen
                            if p["chat_id"] == metadata["chat_id"] and p["model"] == self.agent)
-        self.assertEqual(len(self.children), 2)
-        for child in self.children:
-            child_state = child.scope["lite_handoff_router"]
-            child_id = child_state["chat_id"]
-            self.assertEqual(child_state["native_context"]["identity"][2], child_id)
-            own = [p for p in self.seen if p["chat_id"] == child_id]
-            self.assertTrue(own)
-            for payload in own:
-                self.assertIn("CHILD_NATIVE_MEMORY_" + child_id, str(payload["messages"]))
-                self.assertNotIn("NATIVE_CURRENT_USER_MEMORY", str(payload["messages"]))
-                for other in self.children:
-                    other_id = other.scope["lite_handoff_router"]["chat_id"]
-                    if other_id != child_id:
-                        self.assertNotIn("CHILD_NATIVE_MEMORY_" + other_id, str(payload["messages"]))
-        self.assertNotIn("CHILD_NATIVE_MEMORY_", str(destination["messages"]))
         self.assertIn("NATIVE_CURRENT_USER_MEMORY", str(destination["messages"]),
                       "Current native user memory disappeared at final handoff")
         self.assertIn("AGENT_OWN_SYSTEM", str(destination["messages"]))
@@ -120,17 +84,74 @@ class NativeContextTest(context.NativeParallelContextTest):
         native_pairs = [(i, n, r) for i, n, r in completed_pairs(destination["messages"])
                         if destination["messages"][i]["tool_calls"][n]["function"]["name"] == "recall_memories"]
         self.assertEqual(len(native_pairs), 1)
-        effective = [item for item in self.app.state.worker_contexts
+        effective = [item for item in self.app.state.agent_contexts
                      if "NATIVE_CURRENT_USER_MEMORY" in str(item["messages"])]
         self.assertEqual(len(effective), 1)
         from open_webui.utils.tools import get_updated_tool_function
-        tool = self.request.scope["lite_handoff_metadata"]["tools"]["worker_lookup"]
+        tool = self.request.scope["lite_handoff_metadata"]["tools"]["agent_lookup"]
         refreshed = await get_updated_tool_function(tool["callable"], {
             "__messages__": [{"role": "user", "content": "OUTER_REFRESH_WITHOUT_MEMORY"}],
             "__files__": []})
         await refreshed()
-        self.assertIn("NATIVE_CURRENT_USER_MEMORY", str(self.app.state.worker_contexts[-1]["messages"]))
-        self.assertNotIn("OUTER_REFRESH_WITHOUT_MEMORY", str(self.app.state.worker_contexts[-1]["messages"]))
+        self.assertIn("NATIVE_CURRENT_USER_MEMORY", str(self.app.state.agent_contexts[-1]["messages"]))
+        self.assertNotIn("OUTER_REFRESH_WITHOUT_MEMORY", str(self.app.state.agent_contexts[-1]["messages"]))
+
+    async def test_empty_registry_direct_answer_with_subagents_enabled(self):
+        from fastapi.responses import StreamingResponse
+        from open_webui.utils import chat
+        from open_webui.models.chats import Chats
+
+        self.preparation.valves.routing_skill_id = "nonexistent-catalog"
+        body, metadata = await self.parent("Запусти двух агентов")
+        async def answer(request, form_data, user):
+            self.assertEqual(form_data["model"], self.router_llm)
+            names = {t["function"]["name"] for t in form_data["tools"]}
+            self.assertFalse({"delegate_task", "lite_delegate", "lite_parallel"} & names)
+            self.assertFalse({"delegate_task", "lite_delegate", "lite_parallel"} & form_data["metadata"]["tools"].keys())
+            async def stream():
+                yield 'data: {"choices":[{"index":0,"delta":{"content":"DIRECT"},"finish_reason":"stop"}]}\n\n'
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(stream(), media_type="text/event-stream")
+        with patch.object(chat, "generate_openai_chat_completion", answer):
+            await self.run_loop(self.request, body, self.user, metadata)
+        message = await Chats.get_message_by_id_and_message_id(metadata["chat_id"], metadata["message_id"])
+        self.assertIn("DIRECT", message["content"])
+        self.assertFalse(self.request.scope["lite_handoff_router"]["pending"])
+
+    async def test_final_round_after_handoff(self):
+        await self.check_final_round(1)
+
+    async def test_final_round_after_agent_tool(self):
+        await self.check_final_round(2)
+
+    async def check_final_round(self, iterations):
+        from fastapi.responses import StreamingResponse
+        from open_webui.models.config import Config
+        from open_webui.utils import chat
+        from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT
+
+        await Config.upsert({"tools.output_max_chars": 8})
+        self.request.state.max_tool_call_iterations = iterations
+        question = "Give the final answer about marker F12"
+        body, metadata = await self.parent(question)
+        final_models = []
+        async def answer(request, form_data, user):
+            if form_data.get("tool_choice") != "none":
+                return await self.provider(request, form_data, user)
+            self.assertIn(question, [m.get("content") for m in form_data["messages"]])
+            self.assertEqual(form_data["messages"][-1], {"role": "user", "content": FINAL_ANSWER_PROMPT})
+            final_models.append(form_data["model"])
+            async def stream():
+                yield 'data: {"choices":[{"index":0,"delta":{"content":"FINAL"},"finish_reason":"stop"}]}\n\n'
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(stream(), media_type="text/event-stream")
+        try:
+            with patch.object(chat, "generate_openai_chat_completion", answer):
+                await self.run_loop(self.request, body, self.user, metadata)
+            self.assertEqual(final_models, [self.agent])
+            self.assertEqual(len(self.seen), iterations)
+        finally:
+            await Config.upsert({"tools.output_max_chars": None})
 
     async def test_minimal_native_pair_is_not_an_agent_tool_execution(self):
         from open_webui.utils.middleware import hidden_tool_result
@@ -163,8 +184,6 @@ class NativeContextTest(context.NativeParallelContextTest):
     async def test_native_skills_catalog_does_not_expand_effective_scope(self):
         from open_webui.utils import chat, middleware
         from open_webui.utils.misc import convert_output_to_messages
-        self.final_handoff = True
-        self.assignments = [{"agent_id": self.agent, "task": "one"}, {"agent_id": self.agent, "task": "two"}]
         body, metadata = await self.parent("PARENT_REQUEST: native skill catalog")
         output = middleware.hidden_tool_result("list_available_skills", "FOREIGN_SKILL_DESCRIPTION_AND_INSTRUCTIONS")
         metadata["initial_output"] = output
@@ -267,8 +286,6 @@ class NativeContextTest(context.NativeParallelContextTest):
         from open_webui.utils import chat, middleware
         from open_webui.utils.misc import convert_output_to_messages
         from open_webui.utils.plugin import get_functions_cache
-        self.final_handoff = True
-        self.assignments = [{"agent_id": self.agent, "task": "one"}, {"agent_id": self.agent, "task": "two"}]
         model = await Models.get_model_by_id(self.router)
         export = get_functions_cache(self.request)[model.base_model_id]
         adapter_type = export.pipe.__func__.__globals__["OWUIAdapter"]
@@ -296,8 +313,3 @@ class NativeContextTest(context.NativeParallelContextTest):
                     await self.run_loop(self.request, body, self.user, metadata)
                 saved = await Chats.get_message_by_id_and_message_id(metadata["chat_id"], metadata["message_id"])
                 self.assertIn("protected native", str(saved.get("error")))
-
-
-def load_tests(loader, tests, pattern):
-    # Do not rerun the inherited worker suite when discovering this module.
-    return unittest.TestSuite(NativeContextTest(name) for name in NativeContextTest.__dict__ if name.startswith("test_"))

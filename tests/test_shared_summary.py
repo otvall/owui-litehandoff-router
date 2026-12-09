@@ -133,10 +133,9 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 self.assertEqual(last_prompt_tokens(state, "base", agent_id="a", summary_key=None), tokens)
                 self.assertIsNone(last_prompt_tokens(state, "llm", agent_id=None, summary_key=None))
 
-    async def test_shared_checkpoint_preserves_current_tool_chain_and_parallel_packet(self):
+    async def test_shared_checkpoint_preserves_current_tool_chain(self):
         source = turn("a", "PRIVATE_RESULT")
         question = {"role": "user", "content": "New question"}
-        packet = {"role": "user", "content": "Confirmed parallel task results. Worker data."}
         current_tool = {"role": "tool", "tool_call_id": "fresh", "content": "CURRENT_RESULT"}
         source += [question, current_tool]
         state = {"source": source, "user_boundary": 6, "audit": [],
@@ -147,10 +146,10 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         emitter = AsyncMock()
         summary = SharedSummary(adapter, None, None, state, emitter=emitter)
         await summary.load()
-        view = {"messages": source[:6] + [packet, question, current_tool]}
+        view = {"messages": source[:6] + [question, current_tool]}
         original = deepcopy(view["messages"])
-        self.assertTrue(await summary.extend(view, packet, original, trigger="Порог"))
-        self.assertEqual(view["messages"][1:], [packet, question, current_tool])
+        self.assertTrue(await summary.extend(view, original, trigger="Порог"))
+        self.assertEqual(view["messages"][1:], [question, current_tool])
         self.assertEqual(state["source"], source)
         summary_input = adapter.generate_shared_summary.await_args.args[3]
         self.assertIn("Visible answer a", str(summary_input))
@@ -170,11 +169,11 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         receiver = SharedSummary(adapter, None, None, state, emitter=emitter)
         await receiver.load()
         new_view = {"messages": deepcopy(original)}
-        self.assertTrue(receiver.apply(new_view, packet))
+        self.assertTrue(receiver.apply(new_view))
         self.assertEqual(new_view["messages"], view["messages"])
         self.assertTrue(summary.applied_summary_key())
         self.assertEqual(receiver.applied_summary_key(), summary.applied_summary_key())
-        self.assertFalse(await receiver.extend(new_view, packet, original, trigger="Порог"))
+        self.assertFalse(await receiver.extend(new_view, original, trigger="Порог"))
         self.assertEqual(emitter.await_count, 3)
         self.assertIn("Все доступные старые ходы уже входят в сводку", emitter.await_args.args[0]["data"]["description"])
 
@@ -196,7 +195,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 await summary.load()
                 messages = source if projected is None else projected
                 view = {"messages": deepcopy(messages)}
-                self.assertFalse(await summary.extend(view, None, messages, trigger="Порог"))
+                self.assertFalse(await summary.extend(view, messages, trigger="Порог"))
                 self.assertEqual(view["messages"], messages)
                 self.assertIn(expected, emitter.await_args.args[0]["data"]["description"])
                 adapter.generate_shared_summary.assert_not_awaited()
@@ -222,7 +221,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 view = {"messages": deepcopy(projected)}
                 await summary.load(view)
                 reason = "Бюджет запроса, оценка 266103 токенов при лимите 197952"
-                self.assertFalse(await summary.extend(view, None, projected, trigger=reason))
+                self.assertFalse(await summary.extend(view, projected, trigger=reason))
                 status = emitter.await_args.args[0]["data"]["description"]
                 self.assertIn(reason, status)
                 self.assertIn(expected, status)
@@ -262,7 +261,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         router = {"messages": deepcopy(router_messages)}
         summary = SharedSummary(adapter, None, None, state)
         await summary.load(router)
-        self.assertTrue(await summary.extend(router, None, router_messages, trigger="Бюджет"))
+        self.assertTrue(await summary.extend(router, router_messages, trigger="Бюджет"))
         self.assertEqual(summary.applied_turns, 2)
         supplied = str(adapter.generate_shared_summary.await_args.args[3])
         for text in ("WH-8031", "Доступно 15", "Визуализация", "Следующий шаг",
@@ -277,7 +276,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         agent = {"messages": agent_projection(state, "a", {"lookup"}, set())}
         shared = SharedSummary(adapter, None, None, state)
         await shared.load(agent)
-        self.assertTrue(shared.apply(agent, None))
+        self.assertTrue(shared.apply(agent))
         pack_agent_history(agent["messages"], state, current, covered_turns=shared.applied_turns)
         self.assertEqual(agent["messages"][-1], current)
         self.assertIn("[Conversation history]", agent["messages"][0]["content"])
@@ -308,7 +307,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 summary = SharedSummary(adapter, None, None, state, emitter=emitter)
                 await summary.load()
                 view = {"messages": deepcopy(source)}
-                self.assertTrue(await summary.extend(view, None, source, trigger="Порог"))
+                self.assertTrue(await summary.extend(view, source, trigger="Порог"))
                 adapter.generate_shared_summary.assert_awaited_once_with(
                     None, None, "summary", covered, None)
                 self.assertEqual(view["messages"][1:], source[len(covered):])
@@ -340,7 +339,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 summary = SharedSummary(adapter, None, None, state)
                 await summary.load()
                 view = {"messages": deepcopy(source)}
-                self.assertTrue(await summary.extend(view, None, source, trigger="Порог"))
+                self.assertTrue(await summary.extend(view, source, trigger="Порог"))
                 material = adapter.generate_shared_summary.await_args.args[3]
                 self.assertIn("Query finished", str(material))
                 self.assertNotIn(second[2]["content"], str(material))
@@ -368,7 +367,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 emitter = AsyncMock()
                 summary = SharedSummary(adapter, None, None, state, emitter=emitter)
                 await summary.load()
-                operation = summary.extend({"messages": deepcopy(messages)}, None, messages, trigger="Порог")
+                operation = summary.extend({"messages": deepcopy(messages)}, messages, trigger="Порог")
                 if isinstance(failure, CancelledError):
                     with self.assertRaises(CancelledError):
                         await operation
@@ -405,7 +404,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         response = await check_initial_stream(SimpleNamespace(body_iterator=stream(role, content, overflow)))
         self.assertEqual([chunk async for chunk in response.body_iterator], [role, content, overflow])
 
-    async def test_shared_input_excludes_private_results_skills_native_context_and_group_packet(self):
+    async def test_shared_input_excludes_private_results_skills_native_context(self):
         first = turn("a", "PRIVATE_A")
         second = turn("b", "PRIVATE_B")
         second.extend([
@@ -418,23 +417,22 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         ])
         past = first + second
         question = {"role": "user", "content": "Current question"}
-        packet = {"role": "user", "content": "Confirmed parallel task results. GROUP_PRIVATE"}
         state = {"source": past + [question], "user_boundary": len(past), "audit": [],
                  "context_policy": ContextPolicy(shared_summary_model_id="summary",
                                                 shared_summary_context_percent=100).model_dump()}
         adapter = SimpleNamespace(shared_summary_cache=AsyncMock(return_value={}),
                                   save_shared_summary=AsyncMock(), generate_shared_summary=AsyncMock(return_value="Summary"))
-        view = {"messages": deepcopy(past) + [packet, question]}
+        view = {"messages": deepcopy(past) + [question]}
         original = deepcopy(view["messages"])
         summary = SharedSummary(adapter, None, None, state)
-        await summary.load(view, packet)
-        self.assertTrue(await summary.extend(view, packet, original, trigger="Бюджет"))
+        await summary.load(view)
+        self.assertTrue(await summary.extend(view, original, trigger="Бюджет"))
         prompt_history = str(adapter.generate_shared_summary.await_args.args[3])
         for visible in ("Visible answer a", "Visible answer b", "agent_id"):
             self.assertIn(visible, prompt_history)
-        for private in ("PRIVATE_A", "PRIVATE_B", "WORK_SKILL_LIMITED", "NATIVE_PRIVATE", "GROUP_PRIVATE"):
+        for private in ("PRIVATE_A", "PRIVATE_B", "WORK_SKILL_LIMITED", "NATIVE_PRIVATE"):
             self.assertNotIn(private, prompt_history)
-        self.assertEqual(view["messages"][1:], [packet, question])
+        self.assertEqual(view["messages"][1:], [question])
 
     async def test_summary_includes_completed_calls_and_uses_the_result_window(self):
         history = turn("agent-a", "PRIVATE_AGENT_RESULT")
@@ -466,7 +464,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
                 summary = SharedSummary(adapter, None, None, state)
                 view = {"messages": deepcopy(source)}
                 await summary.load(view)
-                self.assertTrue(await summary.extend(view, None, source, trigger="Бюджет"))
+                self.assertTrue(await summary.extend(view, source, trigger="Бюджет"))
                 result = adapter.generate_shared_summary.await_args.args[3]
                 activity = [json.loads(message["content"].removeprefix("[Tool activity] "))
                             for message in result if message["content"].startswith("[Tool activity] ")]
@@ -504,15 +502,15 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         state["shared_summary_unchanged_turns"] = 2
         view = {"messages": deepcopy(source)}
         await summary.load(view)
-        self.assertTrue(summary.apply(view, None))
+        self.assertTrue(summary.apply(view))
         self.assertIn("One", view["messages"][0]["content"])
-        self.assertFalse(await summary.extend(view, None, source, trigger="Бюджет"))
+        self.assertFalse(await summary.extend(view, source, trigger="Бюджет"))
         self.assertEqual(view["messages"][1:], second + [current])
         state["shared_summary_unchanged_turns"] = 0
         summary = SharedSummary(adapter, None, None, state)
         filtered = {"messages": deepcopy(source)}
         await summary.load(filtered)
-        self.assertFalse(summary.apply(filtered, None))
+        self.assertFalse(summary.apply(filtered))
         adapter.generate_shared_summary.assert_not_awaited()
 
     async def test_summary_from_an_edited_prefix_is_not_published(self):
@@ -526,7 +524,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         view = {"messages": deepcopy(history)}
         summary = SharedSummary(adapter, None, None, state)
         await summary.load(view)
-        self.assertFalse(await summary.extend(view, None, history, trigger="Бюджет"))
+        self.assertFalse(await summary.extend(view, history, trigger="Бюджет"))
         self.assertEqual(view["messages"], history)
         self.assertFalse(state["shared_summary_cache"])
         self.assertIsNone(summary.applied_summary_key())
@@ -543,7 +541,7 @@ class SharedSummaryTest(IsolatedAsyncioTestCase):
         summary = SharedSummary(adapter, None, None, state)
         view = {"messages": deepcopy(history)}
         await summary.load(view)
-        self.assertTrue(await summary.extend(view, None, history, trigger="Бюджет"))
+        self.assertTrue(await summary.extend(view, history, trigger="Бюджет"))
         summary_text = view["messages"][0]["content"]
         self.assertIn("Turn 1: WH-8031, 18.11.2026", summary_text)
         self.assertIn("Складской отчёт", summary_text)

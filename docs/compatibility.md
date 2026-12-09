@@ -1,33 +1,8 @@
-# OWUI compatibility
+# Совместимость с Open WebUI
 
-Разработано и проверено под **Open WebUI 0.13.3**, Python 3.11/3.12.
-Все обращения к внутренним API находятся в `src/lite_handoff_router/owui_adapter.py`.
-Обе Functions содержат информационную metadata `developed_for_open_webui_version`.
-Номер установленной версии не проверяется и не блокирует запуск. На других
-релизах совместимость определяется доступностью используемых API.
+Текущая целевая версия — 0.13.5. Версия стенда, реальные вызовы и открытые проверки приведены в [отчёте приёмки](single-route-0135-acceptance.md).
 
-`ReleaseProfile`, адаптер 0.11.1, отдельные legacy exports и выбор версии
-в builder/native runner удалены. Сохраняются три штатных Skill readers
-(`view_skill`, `read_skill_file`, `grep_skill_files`), обычный `lite_delegate`
-и параллельные задания с прежними defaults: 4 задания / 300 секунд.
-Отключение параллельных заданий через `max_parallel_tasks=0` сохраняется.
-
-Окно результатов, исторические handoff-пакеты и один Router system
-проверены unit/native suites на официальной OWUI 0.13.3. Формат отдельно
-проверен официальным шаблоном GLM-5.3-Flash; это не проверка качества ответов
-живой модели. Окно N по умолчанию выключено, бюджеты и суммаризация пока
-не подключены. [Подробный отчёт](tool-history-context-validation.md).
-
-В обоих XML-каталогах `skill` использует дочерние поля без атрибутов:
-routing — `id/agent_id/agent_name/name/description`, ordinary — `id/name/description`.
-Chat-only Skills Router проверяются от actor и не передаются агентам/работникам.
-
-## Терминал из карточки модели
-
-Агент получает терминал из штатного `meta.terminalId` (Default terminal).
-Выключение Terminal отключает эту привязку. Legacy `meta.lite_handoff.terminal_id`
-сохраняется только как fallback, если `terminalId` отсутствует. Проверки владельца,
-actor identity и отзыв подготовленных callable сохраняются.
+Прежние проверки относятся к указанным версиям Functions и платформы.
 
 ## Исторический переход с 0.12.5 на 0.13.0
 

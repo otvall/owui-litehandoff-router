@@ -129,6 +129,17 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
                     query, __user__=self.writer.model_dump()))
                 self.assertIn(self.model_id, {item["id"] for item in result["items"]})
 
+    async def test_exported_inspector_reads_current_machine_and_explicit_clear(self):
+        from open_webui.models.models import Models, ModelForm
+
+        tool = runpy.run_path(str(Path(__file__).resolve().parents[2] / "dist/routing_skill_authoring.py"))["Tools"]()
+        for binding, configured in (("current", True), ("", False)):
+            await Models.update_model_by_id(self.model_id, ModelForm(
+                id=self.model_id, name=self.model_id, base_model_id="base-llm", params={},
+                meta={"machineId": binding, "terminalId": "previous"}), user_id=self.owner.id)
+            inspected = json.loads(await tool.inspect_agent_model(self.model_id, __user__=self.owner.model_dump()))
+            self.assertIs(inspected["terminal_configured"], configured)
+
     async def test_list_matches_model_id_when_display_name_differs(self):
         from open_webui.models.models import Models, ModelForm
 

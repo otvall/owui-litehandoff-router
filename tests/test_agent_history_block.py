@@ -28,19 +28,18 @@ class AgentHistoryBlockTest(TestCase):
             {"role": "tool", "tool_call_id": "live", "content": "LIVE_RESULT"},
         ]
         system = {"role": "system", "content": "Agent A"}
-        packet = {"role": "user", "content": "Confirmed parallel task results."}
-        messages[:] = [system, *messages[:-1], packet, current, *live]
+        messages[:] = [system, *messages[:-1], current, *live]
         unformatted = deepcopy(messages)
-        pack_agent_history(messages, state, current, packet=packet)
+        pack_agent_history(messages, state, current)
 
-        self.assertEqual(messages[:1] + messages[2:3] + messages[4:], [system, packet, current, *live])
-        self.assertEqual(completed_pairs(messages), [(5, 0, 6)])
+        self.assertEqual(messages[:1] + messages[3:], [system, current, *live])
+        self.assertEqual(completed_pairs(messages), [(4, 0, 5)])
         self.assertEqual(messages[1]["role"], "user")
         label, preserved_image = messages[1]["content"]
         self.assertIn("[Conversation history media]", label["text"])
         self.assertEqual(preserved_image, image)
-        self.assertEqual(messages[3]["role"], "user")
-        text = messages[3]["content"]
+        self.assertEqual(messages[2]["role"], "user")
+        text = messages[2]["content"]
         self.assertTrue(text.startswith(AGENT_HISTORY_HEADING))
         block = json.loads(text.split("\n", 1)[1])
         self.assertEqual([turn["agent_id"] for turn in block["turns"]], ["a", "b"])
@@ -49,7 +48,7 @@ class AgentHistoryBlockTest(TestCase):
         self.assertNotIn("FOREIGN_RESULT", text)
         self.assertIn("withheld from other agents", text)
         self.assertEqual(source, snapshot)
-        pack_agent_history(unformatted, state, current, packet=packet)
+        pack_agent_history(unformatted, state, current)
         self.assertEqual(unformatted, messages)
 
     def test_includes_applied_summary_in_the_same_history_block(self):

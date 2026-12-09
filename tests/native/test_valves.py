@@ -30,31 +30,14 @@ class NativeValvesTest(unittest.IsolatedAsyncioTestCase):
         set_function_module_in_cache(request, identifier, content, module, source)
         url = "/api/v1/functions/id/" + identifier + "/valves"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            result = await client.post(url + "/update", json={
-                "max_parallel_tasks": "0", "parallel_timeout_seconds": "300"})
-            self.assertEqual(result.status_code, 200, result.text)
-            self.assertEqual(result.json(), {"max_parallel_tasks": 0, "parallel_timeout_seconds": 300})
-            saved = await client.get(url)
-            self.assertEqual(saved.json()["max_parallel_tasks"], 0)
-            state = source.group_state(module.Valves(**saved.json()).max_parallel_tasks)
-            self.assertEqual(state["max_tasks"], 0)
             spec = (await client.get(url + "/spec")).json()
-            self.assertEqual(spec["properties"]["max_parallel_tasks"]["minimum"], 0)
-            self.assertEqual(set(spec["properties"]), {
-                "priority", "max_parallel_tasks", "parallel_timeout_seconds",
-                "base_tool_ids", "base_skill_ids", "routing_skill_id", "tool_result_history_limit",
-                "shared_summary_model_id", "context_window_tokens", "shared_summary_trigger_percent",
-            })
+            self.assertNotIn("max_parallel_tasks", spec["properties"])
+            self.assertNotIn("parallel_timeout_seconds", spec["properties"])
             self.assertEqual(spec["properties"]["routing_skill_id"]["default"], "")
             self.assertEqual(module.Valves().shared_summary_context_percent, 60)
-            for bad in (True, "0.5", -1):
-                result = await client.post(url + "/update", json={"max_parallel_tasks": bad})
-                self.assertEqual(result.status_code, 400, (bad, result.text))
-            self.assertEqual((await client.get(url)).json()["max_parallel_tasks"], 0)
-
             self.assertEqual(spec["properties"]["shared_summary_trigger_percent"]["default"], 90)
             previous_values = {
-                "tool_result_history_limit": 5, "max_parallel_tasks": 0, "context_window_tokens": 25000,
+                "tool_result_history_limit": 5, "max_parallel_tasks": 7, "context_window_tokens": 25000,
                 "router_summary_trigger_tokens": 1, "agent_summary_trigger_tokens": 2,
                 "context_input_budget_tokens": 12000, "context_model_input_budgets": {"agent": 6000},
                 "context_model_window_tokens": {"agent": 15000}, "context_safety_margin_tokens": 800,
@@ -63,7 +46,7 @@ class NativeValvesTest(unittest.IsolatedAsyncioTestCase):
             await Functions.update_function_valves_by_id(identifier, previous_values)
             previous = module.Valves(**(await client.get(url)).json())
             self.assertEqual(previous.tool_result_history_limit, 5)
-            self.assertEqual(previous.max_parallel_tasks, 0)
+            self.assertNotIn("max_parallel_tasks", previous.model_dump())
             self.assertEqual(previous.shared_summary_trigger_percent, 90)
             self.assertEqual(previous.context_window_tokens, 25000)
             self.assertNotIn("router_summary_trigger_tokens", previous.model_dump())
@@ -73,7 +56,7 @@ class NativeValvesTest(unittest.IsolatedAsyncioTestCase):
             result = await client.post(url + "/update", json=edited)
             self.assertEqual(result.status_code, 200, result.text)
             saved = (await client.get(url)).json()
-            self.assertEqual(saved, {"tool_result_history_limit": 0, "max_parallel_tasks": 0,
+            self.assertEqual(saved, {"tool_result_history_limit": 0,
                                      "context_window_tokens": 26000, "shared_summary_trigger_percent": 80})
             for field, values in (
                 ("context_window_tokens", (True, 2048, "2049.5")),

@@ -10,8 +10,6 @@ class ContextPolicyTest(unittest.TestCase):
     def test_valves_use_standard_pydantic_conversion_for_all_numbers(self):
         raw = {
             "priority": "-2",
-            "max_parallel_tasks": "0",
-            "parallel_timeout_seconds": "300",
             "tool_result_history_limit": "0",
         }
         valves = Filter.Valves.model_validate(raw)
@@ -21,13 +19,14 @@ class ContextPolicyTest(unittest.TestCase):
 
     def test_valves_preserve_null_and_numeric_validation(self):
         self.assertIsNone(Filter.Valves().tool_result_history_limit)
-        fields = ("priority", "max_parallel_tasks", "parallel_timeout_seconds", "tool_result_history_limit")
+        fields = ("priority", "tool_result_history_limit")
         for field in fields:
             for value in (True, False, "1.5", "", "not-a-number"):
                 with self.subTest(field=field, value=value), self.assertRaises(ValidationError):
                     Filter.Valves(**{field: value})
-        with self.assertRaises(ValidationError):
-            Filter.Valves(parallel_timeout_seconds="0")
+        valves = Filter.Valves(max_parallel_tasks=2, parallel_timeout_seconds="0")
+        self.assertNotIn("max_parallel_tasks", valves.model_dump())
+        self.assertNotIn("parallel_timeout_seconds", valves.model_dump())
 
     def test_runtime_history_limit_is_strict(self):
         self.assertIsNone(ContextPolicy().tool_result_history_limit)

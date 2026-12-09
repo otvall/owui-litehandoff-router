@@ -165,7 +165,7 @@ class ToolHistoryIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("RETAINED_RESULT", str(draft["messages"]))
         summary = SharedSummary(adapter, request, User(), state)
         await summary.load(draft)
-        self.assertTrue(await summary.extend(draft, None, copy.deepcopy(draft["messages"]), trigger="Бюджет"))
+        self.assertTrue(await summary.extend(draft, copy.deepcopy(draft["messages"]), trigger="Бюджет"))
         self.assertIn("Old turn summary", str(draft["messages"]))
         self.assertNotIn("RETAINED_RESULT", str(draft["messages"]))
         self.assertEqual(state["source"], source)
@@ -203,10 +203,9 @@ class ToolHistoryIntegrationTest(unittest.IsolatedAsyncioTestCase):
             for item in message.get("tool_calls", []):
                 if item["function"]["name"] == "lookup":
                     item["function"]["name"] = "base_helper"
-        state["parallel"].update(status="completed", results=[{"agent_id": "b", "result": "FULL_GROUP", "files": []}])
         draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {}, target="a")
         self.assertNotIn("OLD_HTML", str(draft["messages"]))
-        for expected in ("NEW_HTML", "INLET", "FULL_GROUP"):
+        for expected in ("NEW_HTML", "INLET"):
             self.assertIn(expected, str(draft["messages"]))
         await tools["base_helper"]["callable"]()
         self.assertEqual(seen[0], draft["messages"])

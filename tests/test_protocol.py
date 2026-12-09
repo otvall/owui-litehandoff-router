@@ -86,6 +86,43 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "stale"):
             await tool["callable"](agent_id="a")
 
+    async def test_rejects_competing_and_mixed_generations_and_rechecks_access(self):
+        request = SimpleNamespace(scope={}, app=self.request.app)
+        metadata = {}
+        adapter = Directory()
+        state = begin(request, {"model": "router", "messages": []}, metadata, "u",
+                      self.state["registry"], [], [], [])
+        invoke = delegate_tool(adapter, request, self.user, metadata, state)["callable"]
+        first = call("lite_delegate", "d", {"agent_id": "a"})
+        for other in (call("lite_delegate", "other", {"agent_id": "a"}),
+                      call("lite_delegate", "other", {"agent_id": "b"}),
+                      call("view_skill", "s", {"id": "route-a"})):
+            observe_response({"choices": [{"message": {"tool_calls": [first, other]}}]}, state, {"kind": "router"})
+            with self.assertRaisesRegex(ValueError, "only Tool call"):
+                await invoke(agent_id="a")
+        observe_response({"choices": [{"message": {"tool_calls": [first]}}]}, state, {"kind": "router"})
+        with patch.object(adapter, "model", side_effect=PermissionError("revoked")), self.assertRaises(PermissionError):
+            await invoke(agent_id="a")
+        self.assertEqual(state["pending"], [])
+
+    async def test_compact_receipt_survives_native_truncation_only_for_observed_call(self):
+        request = SimpleNamespace(scope={}, app=self.request.app)
+        metadata = {}
+        state = begin(request, {"model": "router", "messages": []}, metadata, "u", self.state["registry"], [], [], [])
+        observed = call("lite_delegate", "server-call", {"agent_id": "a"})
+        observe_response({"choices": [{"message": {"tool_calls": [observed]}}]}, state, {"kind": "router"})
+        receipt = await delegate_tool(Directory(), request, self.user, metadata, state)["callable"](agent_id="a")
+        self.assertNotIn("router_calls", json.loads(receipt))
+        text = f"{receipt[:4]}\n\n[Truncated: {len(receipt)} characters, limit 4]"
+        messages = [{"role": "assistant", "tool_calls": [observed]},
+                    {"role": "tool", "tool_call_id": "server-call", "content": text}]
+        forged = copy.deepcopy(messages)
+        forged[0]["tool_calls"][0]["id"] = forged[1]["tool_call_id"] = "other"
+        with self.assertRaises(ValueError):
+            confirmed_target(state, forged)
+        self.assertEqual(confirmed_target(state, messages), "a")
+        self.assertEqual(messages[-1]["content"], receipt)
+
     async def test_pipe_selects_only_after_successful_exchange(self):
         request = SimpleNamespace(scope={}, state=SimpleNamespace(), app=SimpleNamespace(state=SimpleNamespace(
             MODELS={"llm": {"owned_by": "openai"}, "a": {"owned_by": "openai"}}

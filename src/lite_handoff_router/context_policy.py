@@ -8,8 +8,6 @@ CONTEXT_SAFETY_MARGIN_TOKENS = 1024
 
 
 def summary_model_id(state):
-    if state.get("worker"):
-        return ""
     return ((state.get("context_policy") or {}).get("shared_summary_model_id") or "").strip()
 
 

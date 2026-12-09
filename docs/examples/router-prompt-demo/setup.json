@@ -34,7 +34,6 @@
       "source": "chat"
     }
   ],
-  "max_parallel_tasks": 0,
   "system_messages": 1,
   "tool_names": [
     "read_routing_profile",
@@ -43,7 +42,7 @@
     "grep_skill_files",
     "read_skill_file"
   ],
-  "system_characters": 7379,
+  "system_characters": 5200,
   "catalog_characters": 1503,
   "catalog_delivery": "server-only list_available_skills tool result"
 }

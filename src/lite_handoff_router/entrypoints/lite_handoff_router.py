@@ -2,15 +2,11 @@
 
 from pydantic import BaseModel, Field
 
-from ..model_execution import prepare_model
-from ..completion_context import CompletionContext
-from ..context_policy import summary_model_id
+from ..execution import prepare_execution
 from ..owui_adapter import OWUIAdapter
 from ..protocol import confirmed_target
-from ..runtime import require, metadata_draft, publish
+from ..runtime import require
 from ..history import refresh_source
-from ..capabilities import close_mcp_sessions
-from ..native_context import capture_native_context
 from ..routing_trace import record_routing_event
 
 
@@ -26,35 +22,19 @@ class Pipe:
         adapter = OWUIAdapter()
         user = await adapter.user(__user__["id"])
         state = require(__request__, __metadata__, user.id)
-        refresh_source(state, body.get("messages", []))
-        if state.get("native_context") is None:
-            converted = (adapter.native_context_messages(__request__, __metadata__, state)
-                         if __request__.scope["lite_handoff_metadata"].get("initial_output") else [])
-            if not converted and getattr(getattr(__request__, "state", None), "tool_approval_resume", None):
-                converted = await adapter.native_resume_context(__request__, __metadata__, state, user)
-                state["source"].extend(converted)
-            capture_native_context(__request__, __metadata__, state, converted)
+        state["router_llm"] = self.valves.orchestrator_model_id
+        messages = body.get("messages", [])
+        final_instruction = None
+        if body.get("tool_choice") == "none" and messages and state.get("generation"):
+            from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT
+            if messages[-1] == {"role": "user", "content": FINAL_ANSWER_PROMPT}:
+                final_instruction = messages[-1]
+        refresh_source(state, messages, final_answer=final_instruction is not None)
         target = confirmed_target(state, state["source"])
-        sessions_before = set(__request__.scope.get("lite_handoff_mcp", {}))
-        try:
-            if target and summary_model_id(state) and state.get("historical_handoff_statuses") is None:
-                state["historical_handoff_statuses"] = await adapter.historical_handoff_statuses(
-                    __request__, __metadata__, state, user)
-            draft, tools = await prepare_model(
-                adapter, __request__, body, user, metadata_draft(__metadata__), state,
-                self.valves.orchestrator_model_id,
-                {"__event_emitter__": __event_emitter__, "__event_call__": __event_call__,
-                 "__oauth_token__": __oauth_token__}, target=target,
-            )
-            completion = CompletionContext(adapter, __request__, user, state, draft, target, emitter=__event_emitter__)
-            await completion.prepare()
-        except BaseException:
-            sessions = __request__.scope.get("lite_handoff_mcp", {})
-            await close_mcp_sessions(sessions.pop(key) for key in list(sessions) if key not in sessions_before)
-            await record_routing_event(adapter, state, user, "prepare_execution", "failed", target)
-            raise
-
-        publish(__request__, __metadata__, draft["metadata"], tools)
+        events = {"__event_emitter__": __event_emitter__, "__event_call__": __event_call__,
+                  "__oauth_token__": __oauth_token__}
+        completion = await prepare_execution(adapter, __request__, body, user, __metadata__, state,
+                                             events, target, final_instruction=final_instruction)
         if target:
             was_active = state["active_agent"]
             state["active_agent"] = target

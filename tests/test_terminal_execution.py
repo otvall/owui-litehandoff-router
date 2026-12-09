@@ -62,7 +62,7 @@ class TerminalExecutionTest(unittest.IsolatedAsyncioTestCase):
     async def test_opt_in_transitions_and_continuations_replace_terminal_context(self):
         for target,terminal in ((None,"client"),("a","t1"),("a","t1"),("b","t2"),("c",None),(None,"client")):
             draft,tools=await self.prepare(target)
-            self.assertEqual(draft["metadata"].get("terminal_id"),terminal)
+            self.assertEqual(draft["metadata"].get("machine_id"),terminal)
             self.assertEqual("run_command" in tools,bool(terminal))
             self.assertNotIn("CLIENT_TERMINAL_GUIDE",str(draft["messages"]))
             self.assertNotIn("browser-terminal",str(draft["metadata"].get("tool_servers")))
@@ -79,13 +79,13 @@ class TerminalExecutionTest(unittest.IsolatedAsyncioTestCase):
         meta.pop("lite_handoff")
         meta.update(terminalId="t1",capabilities={"terminal":True})
         draft,tools=await self.prepare("a")
-        self.assertEqual(draft["metadata"]["terminal_id"],"t1")
+        self.assertEqual(draft["metadata"]["machine_id"],"t1")
         self.assertEqual(await tools["run_command"]["callable"](),"t1")
         meta["capabilities"]["terminal"]=False
         with self.assertRaisesRegex(ValueError,"detached"):
             await tools["run_command"]["callable"]()
         draft,tools=await self.prepare("a")
-        self.assertNotIn("terminal_id",draft["metadata"])
+        self.assertNotIn("machine_id",draft["metadata"])
         self.assertNotIn("run_command",tools)
         self.assertEqual(len(self.adapter.executions),1)
 
@@ -108,7 +108,7 @@ class TerminalExecutionTest(unittest.IsolatedAsyncioTestCase):
             await self.prepare("a")
         self.assertIs(self.metadata["tools"],old_registry)
         self.assertEqual(set(old_registry),old_names)
-        self.assertEqual(self.metadata["terminal_id"],"client")
+        self.assertEqual(self.metadata["machine_id"],"client")
 
     async def test_collision_is_rejected_without_overwriting_any_tool(self):
         for name in ("a_tool","view_skill","lite_delegate","lite_parallel","delegate_task"):
@@ -123,6 +123,8 @@ class TerminalExecutionTest(unittest.IsolatedAsyncioTestCase):
         def replace_type(body): registry(body)["run_command"]["type"]="external"
         def replace_id(body): registry(body)["run_command"]["tool_id"]="terminal:other"
         mutations=[lambda b:b["metadata"].update(terminal_id="other"),
+                   lambda b:b["metadata"].update(machine_id="other"),
+                   lambda b:b["metadata"]["chat_context"].update(machine_id="other"),
                    lambda b:registry(b).pop("run_command"),replace_callable,replace_schema,replace_type,replace_id,
                    lambda b:b.update(terminal_id="other"),
                    lambda b:b["metadata"].update(terminal_skills=["foreign"])]
@@ -137,10 +139,10 @@ class TerminalExecutionTest(unittest.IsolatedAsyncioTestCase):
             await self.prepare("c")
 
     async def test_parallel_preparations_keep_identically_named_callables_separate(self):
-        async def worker(target,chat):
+        async def prepare_request(target,chat):
             metadata=metadata_draft(self.metadata)
             metadata["chat_id"]=chat
             _,tools=await prepare_model(self.adapter,self.request,self.body,User(),metadata,self.state,"llm",{},target=target)
             return await tools["run_command"]["callable"]()
-        self.assertEqual(await asyncio.gather(worker("a","child-a"),worker("b","child-b")),["t1","t2"])
-        self.assertEqual({(t,c) for t,c,_ in self.adapter.executions},{("t1","child-a"),("t2","child-b")})
+        self.assertEqual(await asyncio.gather(prepare_request("a","chat-a"),prepare_request("b","chat-b")),["t1","t2"])
+        self.assertEqual({(t,c) for t,c,_ in self.adapter.executions},{("t1","chat-a"),("t2","chat-b")})

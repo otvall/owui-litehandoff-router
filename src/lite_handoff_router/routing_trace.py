@@ -22,6 +22,21 @@ def trusted_routing_trace(message, chat_id, message_id, secret):
     return None
 
 
+def argument_digest(arguments):
+    encoded = json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def checkpoint_calls(state, llm_id, tools):
+    observed = [c for c in state["audit"] if c["generation"] == state["generation"]]
+    return {"user_id": state["user_id"], "user_message_id": state.get("user_message_id"),
+            "agent_id": state["active_agent"], "generation": state["generation"],
+            "router_llm": llm_id, "chat_machine": state.get("chat_terminal_id"),
+            "chat_skills": state.get("chat_skill_ids", []),
+            "calls": [{"id": c["id"], "name": c["name"], "digest": argument_digest(c["arguments"]),
+                       "tool_id": (tools.get(c["name"]) or {}).get("tool_id")} for c in observed]}
+
+
 async def record_routing_event(adapter, state, user, stage=None, status=None, agent_id=None):
     trace = state.get("routing_trace")
     if trace is None:

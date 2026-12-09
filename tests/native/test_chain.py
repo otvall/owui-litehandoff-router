@@ -253,7 +253,7 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(statuses, ["Передача: " + agent_id])
         audit = request.scope["lite_handoff_router"]["audit"]
         self.assertEqual([record["executor"]["kind"] for record in audit], ["router", "router", "agent", "agent"])
-        self.assertEqual(len(request.scope["lite_handoff_router"]["pending"][0]["router_calls"]), 2)
+        self.assertNotIn("router_calls", marker)
 
         # Replay the real grouped output as OWUI does for a subsequent message.
         from open_webui.utils.misc import convert_output_to_messages

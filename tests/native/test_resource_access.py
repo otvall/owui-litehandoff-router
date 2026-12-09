@@ -151,7 +151,7 @@ class Tools:
             row.user_id = owner_id
             await session.commit()
 
-    async def test_private_router_and_worker_resources_keep_execution_identity_after_refresh(self):
+    async def test_private_router_and_agent_resources_keep_execution_identity_after_refresh(self):
         from starlette.requests import Request
 
         async def run(actor, target):
@@ -292,9 +292,11 @@ class Tools:
                 self.assertEqual((await self.adapter.file(identifier,owner))["id"],identifier)
                 with self.assertRaisesRegex(ValueError,"unavailable or denied"):
                     await self.adapter.file(identifier,denied)
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "unavailable or denied"):
+                    await self.adapter.file(identifier, owner)
         identifier=str(uuid4())
-        await Chats.insert_new_chat(identifier,self.one.id,ChatForm(chat={"title":"Private execution"}),
-                                   internal_meta={"internal":True,"type":"subagent"})
+        await Chats.insert_new_chat(identifier,self.one.id,ChatForm(chat={"title":"Private execution"}))
         self.assertIsNotNone(await Chats.get_accessible_chat_by_id(identifier,self.one))
         self.assertIsNone(await Chats.get_accessible_chat_by_id(identifier,self.agent_owner))
 
@@ -315,7 +317,7 @@ class Tools:
             async def list_tool_specs(self): return [{"name":"identity"}]
             async def disconnect(self): pass
 
-        async def token(user_id,server_id):
+        async def token(user_id, server_id, *, force_refresh=False):
             return {"access_token":"fixture-"+user_id} if user_id != self.two.id else None
 
         oauth = AsyncMock(side_effect=token)

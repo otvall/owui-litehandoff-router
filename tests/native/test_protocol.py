@@ -60,6 +60,12 @@ class NativeDelegateArgumentsTest(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertEqual(confirmed_target(state, messages), "a")
 
+    async def test_machine_override_fails_before_target_selection(self):
+        for extra in ({"machine_id": "other"}, {"url": "http://other.invalid"}):
+            _, result, state, *_ = await self.invoke({"agent_id": "a", **extra})
+            self.assertIn("arguments", result["error"])
+            self.assertEqual(state["pending"], [])
+
     async def test_extra_task_cannot_hide_another_tool_call(self):
         _, result, state, *_ = await self.invoke({"agent_id": "a", "task": "ignored"}, extra_call=True)
         self.assertIn("only Tool call", result["error"])

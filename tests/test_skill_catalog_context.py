@@ -138,25 +138,21 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(state["pending"], [])
 
     async def test_agents_without_skills_receive_neither_catalog_nor_reading_instructions(self):
-        for worker in (False, True):
-            with self.subTest(worker=worker):
-                request, body, metadata, state = self.setup(0)
-                request.app.state.MODELS["a"]["info"]["meta"]["skillIds"] = []
-                state["worker"] = worker
-                draft, tools = await prepare_model(
-                    CatalogAdapter(), request, body, User(), metadata_draft(metadata), state, "llm", {}, target="a")
-                self.assertEqual(catalog_ids(draft["messages"]), set())
-                for name in ("list_available_skills", "view_skill", "read_skill_file", "grep_skill_files"):
-                    self.assertNotIn(name, str(draft["messages"]))
-                    self.assertNotIn(name, tools)
-                self.assertNotIn("OLD_WIDE_CATALOG", str(draft))
-                self.assertEqual(last_question(draft["messages"])["content"], "Actual question")
+        request, body, metadata, state = self.setup(0)
+        request.app.state.MODELS["a"]["info"]["meta"]["skillIds"] = []
+        draft, tools = await prepare_model(
+            CatalogAdapter(), request, body, User(), metadata_draft(metadata), state, "llm", {}, target="a")
+        self.assertEqual(catalog_ids(draft["messages"]), set())
+        for name in ("list_available_skills", "view_skill", "read_skill_file", "grep_skill_files"):
+            self.assertNotIn(name, str(draft["messages"]))
+            self.assertNotIn(name, tools)
+        self.assertNotIn("OLD_WIDE_CATALOG", str(draft))
+        self.assertEqual(last_question(draft["messages"])["content"], "Actual question")
 
     async def test_catalog_stays_after_question_across_tool_continuations(self):
-        for target, worker in ((None, False), ("a", False), ("a", True)):
-            with self.subTest(target=target, worker=worker):
+        for target in (None, "a"):
+            with self.subTest(target=target):
                 request, body, metadata, state = self.setup(0)
-                state["worker"] = worker
                 adapter = CatalogAdapter()
                 first, _ = await prepare_model(
                     adapter, request, body, User(), metadata_draft(metadata), state, "llm", {}, target=target)
@@ -183,12 +179,11 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(messages[question + 3:], state["source"][-2 * generation:])
 
     async def test_disabled_builtin_skills_do_not_break_model_preparation(self):
-        for target, worker in ((None, False), ("a", False), ("a", True)):
-            with self.subTest(target=target, worker=worker):
+        for target in (None, "a"):
+            with self.subTest(target=target):
                 request, body, metadata, state = self.setup(0)
                 model = request.app.state.MODELS[target or "router"]
                 model["info"]["meta"].update(capabilities={"builtin_tools": True}, builtinTools={"skills": False})
-                state["worker"] = worker
                 adapter = CatalogAdapter()
                 adapter.builtins = AsyncMock(return_value={})
                 draft, tools = await prepare_model(

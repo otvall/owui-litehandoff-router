@@ -1,7 +1,7 @@
 import copy
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from lite_handoff_router.entrypoints import lite_handoff_router
 from lite_handoff_router.protocol import delegate
@@ -14,6 +14,7 @@ from tests.test_router import User
 class AtomicAdapter(IsolatedAdapter):
     fail = False
     bad_name = False
+    redirect = False
 
     async def tools(self, request, tool_ids, user, extra):
         tools = await super().tools(request, tool_ids, user, extra)
@@ -34,6 +35,15 @@ class AtomicAdapter(IsolatedAdapter):
             raise ValueError("Destination filter failed")
         if self.bad_name:
             body["metadata"]["tools"]["a_tool"]["spec"]["name"] = "unregistered"
+        if self.redirect == "body":
+            body["model"] = "llm"
+        elif self.redirect == "metadata":
+            body["metadata"]["model"]["id"] = "llm"
+            self.session = SimpleNamespace(stop=Mock(), close=AsyncMock())
+            request.scope.setdefault("lite_handoff_mcp", {})["inlet"] = self.session
+        elif self.redirect == "alias":
+            body["metadata"]["tools"]["background"] = {"spec": {"name": "background"},
+                "tool_id": "builtin:delegate_task", "callable": lambda: None}
         return body
 
 
@@ -73,6 +83,19 @@ class AtomicTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(metadata["tools"], old_tools)
             self.assertEqual(set(metadata["tools"]), old_names)
             adapter.bad_name = False
+            for mutation, error in (("body", "model"), ("metadata", "model"), ("alias", "protected Tool")):
+                adapter.redirect = mutation
+                sent = len(adapter.calls)
+                with self.assertRaisesRegex(ValueError, error):
+                    await pipe.pipe(continuation, request, {"id": "u"}, metadata)
+                self.assertIsNone(state["active_agent"])
+                self.assertIs(metadata["tools"], old_tools)
+                self.assertEqual(len(adapter.calls), sent)
+                if mutation == "metadata":
+                    adapter.session.stop.assert_called_once()
+                    adapter.session.close.assert_awaited_once()
+                    self.assertNotIn("inlet", request.scope["lite_handoff_mcp"])
+            adapter.redirect = False
             await pipe.pipe(continuation, request, {"id": "u"}, metadata)
             observed = await metadata["tools"]["a_tool"]["callable"]()
             self.assertIn("INLET_EDIT", str(observed))

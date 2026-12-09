@@ -1,7 +1,7 @@
 """Disposable native proof for owner authorization and execution-user identity.
 
 Checks the product adapter against real private resources and MCP transport.
-Run with the project's OWUI 0.13.3 virtualenv; it uses its own SQLite database
+Run with the project's OWUI 0.13.5 virtualenv; it uses its own SQLite database
 and an ephemeral loopback MCP endpoint, never the running OWUI database.
 """
 
@@ -123,7 +123,7 @@ class Tools:
     class OAuth:
         allowed = {one.id,two.id,owner.id}
 
-        async def get_oauth_token(self, user_id, server_id):
+        async def get_oauth_token(self, user_id, server_id, *, force_refresh=False):
             return {"access_token":"fixture-token-" + user_id} if user_id in self.allowed else None
 
     app.state.oauth_client_manager = OAuth()

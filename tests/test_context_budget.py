@@ -81,7 +81,7 @@ class PipeContextBudgetTest(IsolatedAsyncioTestCase):
         with (
             patch("lite_handoff_router.entrypoints.lite_handoff_router.OWUIAdapter", return_value=adapter),
             patch("lite_handoff_router.entrypoints.lite_handoff_router.confirmed_target", return_value=recipient),
-            patch("lite_handoff_router.entrypoints.lite_handoff_router.prepare_model",
+            patch("lite_handoff_router.execution.prepare_model",
                   AsyncMock(return_value=(draft, {"fixture": tool}))),
         ):
             result = await pipe.pipe(body, request, {"id": "owner"}, metadata, __event_emitter__=emitter)

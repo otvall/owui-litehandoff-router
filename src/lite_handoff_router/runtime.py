@@ -7,7 +7,6 @@ cannot establish the server binding in a different HTTP request.
 from copy import deepcopy
 from uuid import uuid4
 
-from .parallel_state import group_state
 from .context_policy import ContextPolicy
 
 SCOPE_KEY = "lite_handoff_router"
@@ -15,13 +14,20 @@ RECEIPT = "lite_router"
 
 
 def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, skill_ids,
-          *, max_parallel_tasks=4, parallel_timeout_seconds=300, context_policy=None, chat_skill_ids=(),
+          *, context_policy=None, chat_skill_ids=(),
           routing_skill_id=""):
+    chat_terminal_id = body.get("machine_id", body.get("terminal_id"))
+    # Lite resolves the machine when preparing the current executor. Consuming
+    # the selection here keeps native preprocessing from appending its project
+    # instructions or resolving a second set of machine tools.
+    body.pop("machine_id", None)
+    body.pop("terminal_id", None)
     state = {
         "request_id": uuid4().hex, "user_id": user_id,
         "chat_id": metadata.get("chat_id"), "message_id": metadata.get("message_id"),
+        "user_message_id": metadata.get("user_message_id"),
         "router_id": body["model"], "registry": deepcopy(registry),
-        "chat_terminal_id": body.get("terminal_id") if isinstance(body.get("terminal_id"), str) else None,
+        "chat_terminal_id": chat_terminal_id.strip() or None if isinstance(chat_terminal_id, str) else None,
         "diagnostics": diagnostics, "base_tool_ids": list(tool_ids),
         "base_skill_ids": list(skill_ids), "source": deepcopy(body.get("messages", [])),
         "chat_skill_ids": list(chat_skill_ids),
@@ -34,7 +40,6 @@ def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, ski
         "generation": 0, "audit": [],
         "native_context": None,
         "context_policy": ContextPolicy.model_validate(context_policy or {}).model_dump(),
-        "parallel": group_state(max_parallel_tasks, parallel_timeout_seconds),
     }
     request.scope[SCOPE_KEY] = state
     request.scope["lite_handoff_metadata"] = metadata

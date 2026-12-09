@@ -10,7 +10,7 @@ from .prompt_usage import last_prompt_tokens, prompt_token_count, remember_promp
 from .protocol import last_user
 from .provider_errors import ProviderContextOverflow
 from .shared_summary import SharedSummary, emit_context_status
-from .routing_trace import record_routing_event
+from .routing_trace import checkpoint_calls, record_routing_event
 
 
 class CompletionContext:
@@ -24,15 +24,14 @@ class CompletionContext:
         if target:
             info = (draft["metadata"].get("model") or {}).get("info") or {}
             self.model_id = info.get("base_model_id") or self.model_id
-        self.packet = state.get("shared_summary_packet")
         self.summary = (SharedSummary(adapter, request, user, state, emitter=emitter)
                         if summary_model_id(state) else None)
         self.full_messages = deepcopy(draft["messages"]) if self.summary else None
 
     async def prepare(self):
         if self.summary:
-            await self.summary.load(self.draft, self.packet)
-            self.summary.apply(self.draft, self.packet)
+            await self.summary.load(self.draft)
+            self.summary.apply(self.draft)
         if self.draft.get("stream"):
             options = self.draft.get("stream_options")
             self.draft["stream_options"] = {
@@ -59,13 +58,13 @@ class CompletionContext:
 
     async def compact(self, trigger):
         return self.summary is not None and await self.summary.extend(
-            self.draft, self.packet, self.full_messages, trigger=trigger, pack=self.pack)
+            self.draft, self.full_messages, trigger=trigger, pack=self.pack)
 
     def pack(self):
-        if self.target and not self.state.get("worker"):
+        if self.target:
             pack_agent_history(
                 self.draft["messages"], self.state, self.state.get("agent_history_question"),
-                covered_turns=self.summary.applied_turns if self.summary else 0, packet=self.packet,
+                covered_turns=self.summary.applied_turns if self.summary else 0,
             )
 
     async def fit_budget(self, *, proactive=False):
@@ -147,7 +146,15 @@ class CompletionContext:
                                           action="lite_prompt_usage")
 
         async def record_outcome(status):
+            trace = self.state["routing_trace"]
+            trace.pop("approval", None)
+            if status == "tools_pending":
+                trace["approval"] = checkpoint_calls(
+                    self.state, self.state.get("router_llm"), self.draft["metadata"]["tools"])
+
             await record_routing_event(self.adapter, self.state, self.user, "execution", status, self.target)
+            if trace.get("approval") and self.state.get("chat_id") and self.state.get("message_id"):
+                self.adapter.stage_approval(self.request, self.state)
 
         usage_handler = record_usage if self.target or self.summary else None
         trace_handler = record_outcome if self.state.get("routing_trace") is not None else None

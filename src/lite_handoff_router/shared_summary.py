@@ -71,11 +71,11 @@ def summary_error_details(error):
     return " | ".join(details)
 
 
-def summary_projection_turns(messages, packet):
+def summary_projection_turns(messages):
     """Completed turns as received before/after destination inlets."""
-    starts = [i for i, message in enumerate(messages) if actual_user(message) and message != packet]
+    starts = [i for i, message in enumerate(messages) if actual_user(message)]
     sequence = [messages[start:end] for start, end in zip(starts, starts[1:])]
-    return [[message for message in turn if message.get("role") != "system" and message != packet]
+    return [[message for message in turn if message.get("role") != "system"]
             for turn in sequence]
 
 
@@ -233,8 +233,8 @@ class SharedSummary:
     async def status(self, description, *, done, error=False, action="lite_shared_summary"):
         await emit_context_status(self.emitter, description, done=done, error=error, action=action)
 
-    def eligible_boundaries(self, messages, packet):
-        users = [i for i, m in enumerate(messages) if actual_user(m) and m != packet]
+    def eligible_boundaries(self, messages):
+        users = [i for i, m in enumerate(messages) if actual_user(m)]
         guard = self.state.get("shared_summary_unchanged_turns")
         protected = self.state.get("shared_summary_protected", ())
         # A destination filter may rewrite user messages. Match the whole candidate
@@ -254,7 +254,7 @@ class SharedSummary:
             boundaries[count] = (users[0], users[count])
         return boundaries, None
 
-    async def load(self, draft=None, packet=None):
+    async def load(self, draft=None):
         if not self.turns:
             return
         cache = self.state.get("shared_summary_cache")
@@ -264,7 +264,7 @@ class SharedSummary:
         if draft is None:
             eligible = range(1, len(self.turns) + 1)
         else:
-            eligible, _ = self.eligible_boundaries(draft["messages"], packet)
+            eligible, _ = self.eligible_boundaries(draft["messages"])
         self.checkpoint_turns = next((count for count in reversed(eligible)
                                       if cache.get(self.turns[count - 1]["key"])), 0)
 
@@ -275,26 +275,25 @@ class SharedSummary:
         text = self.state["shared_summary_cache"][key]
         return key + ":" + hashlib.sha256(text.encode()).hexdigest()
 
-    def apply(self, draft, packet):
+    def apply(self, draft):
         count = self.checkpoint_turns
         if not count:
             return False
         messages = draft["messages"]
-        eligible, _ = self.eligible_boundaries(messages, packet)
+        eligible, _ = self.eligible_boundaries(messages)
         bounds = eligible.get(count)
         if bounds is None:
             return False
         start, end = bounds
-        kept = [message for message in messages[start:end] if message == packet]
         key = self.turns[count - 1]["key"]
         summary = shared_summary_reference(self.state["shared_summary_cache"][key], self.turns[:count])
-        messages[start:end] = [{"role": "user", "content": SHARED_SUMMARY_PREFIX + summary}, *kept]
+        messages[start:end] = [{"role": "user", "content": SHARED_SUMMARY_PREFIX + summary}]
         self.applied_turns = count
         return True
 
-    async def extend(self, draft, packet, full_messages, *, trigger, pack=None):
+    async def extend(self, draft, full_messages, *, trigger, pack=None):
         start = self.checkpoint_turns
-        eligible, blocker = self.eligible_boundaries(full_messages, packet)
+        eligible, blocker = self.eligible_boundaries(full_messages)
         last = max(eligible, default=0)
         candidates = self.turns[start:last]
         if not candidates:
@@ -306,15 +305,14 @@ class SharedSummary:
                 reason = "В истории ещё нет старых ходов. Текущий ход защищён."
             await self.status(f"Сжатие пропущено ({trigger}). {reason}", done=True)
             return False
-        # Count the model-facing history before agent packing. The preserved
-        # parallel result packet and turns already covered by a summary add no weight.
+        # Count the unsummarized model-facing history before agent packing.
         turn_sizes = []
         previous_end = eligible[start][1] if start else eligible[1][0]
         for count in range(start + 1, last + 1):
             end = eligible[count][1]
             turn_sizes.append(sum(
                 len(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
-                for message in full_messages[previous_end:end] if message != packet
+                for message in full_messages[previous_end:end]
             ))
             previous_end = end
         total_chars = sum(turn_sizes)
@@ -373,7 +371,7 @@ class SharedSummary:
             cache[key] = saved if isinstance(saved, str) else summary
             before = estimate_context_budget(draft).total
             draft["messages"][:] = deepcopy(full_messages)
-            applied = self.apply(draft, packet)
+            applied = self.apply(draft)
             if applied:
                 if pack is not None:
                     pack()

@@ -19,8 +19,7 @@
 использовались: это прямой native backend-вызов внутри Docker.
 
 Основной системный промпт взят целиком из
-`docs/templates/router-system-prompt.md`. Для этого примера parallel выключен
-через `max_parallel_tasks=0`; вызовов рабочих Tools и прошлой истории нет.
+`docs/templates/router-system-prompt.md`. Текст примера обновлён для одиночного маршрута. Вызовов рабочих Tools и прошлой истории нет.
 
 Файлы:
 

@@ -144,11 +144,11 @@ def routing_guidance():
         'briefly explain their capabilities. '
         'Do not delegate merely to describe capabilities. Only list agents from this manifest; '
         'if none have agent_id, explicitly say that no agents are currently available.\n'
-        "Before lite_delegate or any delegate_task assignment, read that agent's complete routing profile "
+        "Before lite_delegate, read that agent's complete routing profile "
         "in the current request with read_routing_profile(agent_id=...). Follow next_offset with "
         "the same agent_id until it is null. Reuse a profile already read in this request. "
         "If reading fails, report the limitation and do not delegate to that agent. "
-        "Use the exact agent_id from the same entry in lite_delegate or delegate_task."
+        "Use the exact agent_id from the same entry in lite_delegate."
     )
 
 

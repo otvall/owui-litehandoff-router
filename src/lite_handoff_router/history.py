@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from .protocol import actual_user, completed_pairs, object_value, tool_image, last_user
+from .protocol import restore_handoff_receipts, actual_user, completed_pairs, object_value, tool_image, last_user
 from .skills import READERS, ROUTING_PROFILE_READER, SKILL_CATALOG
 from .native_context import NATIVE_CONTEXT_NAMES, native_record, project_native_results
 from .tool_history import result_status
@@ -105,8 +105,10 @@ def analyze(messages, *, current_boundary=None, audit=()):
     return sorted(exchanges, key=lambda exchange: exchange.result_index)
 
 
-def refresh_source(state, incoming):
+def refresh_source(state, incoming, *, final_answer=False):
     """Merge only this request's native continuation into its original prefix."""
+    if final_answer:
+        incoming = incoming[:-1]
     current = last_user(incoming)
     original = state["original_source"][state["user_boundary"]] if state["user_boundary"] >= 0 else None
     if original and tool_image(original):
@@ -116,6 +118,7 @@ def refresh_source(state, incoming):
     if current < 0:
         raise ValueError("Native continuation has no current user message")
     state["source"] = deepcopy(state["original_source"][:state["user_boundary"]]) + deepcopy(incoming[current:])
+    restore_handoff_receipts(state["source"], state.get("saved_handoffs"))
 
 
 def exchange_name(messages, exchange):

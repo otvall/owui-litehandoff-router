@@ -29,7 +29,7 @@ def history_content(content, media):
     return parts
 
 
-def pack_agent_history(messages, state, current_question, *, covered_turns=0, packet=None):
+def pack_agent_history(messages, state, current_question, *, covered_turns=0):
     if current_question is None:
         return
     question_id = current_question.get("id")
@@ -40,8 +40,7 @@ def pack_agent_history(messages, state, current_question, *, covered_turns=0, pa
     if current is None:
         return
     first = 1 if messages[0].get("role") == "system" else 0
-    section = messages[first:current]
-    past = [m for m in section if m != packet]
+    past = messages[first:current]
     if not past:
         return
 
@@ -117,5 +116,4 @@ def pack_agent_history(messages, state, current_question, *, covered_turns=0, pa
         if attachments:
             media_message["files"] = attachments
         block.append(media_message)
-    retained = [m for m in section if m == packet]
-    messages[first:current] = [*block, *retained, {"role": "user", "content": text}]
+    messages[first:current] = [*block, {"role": "user", "content": text}]

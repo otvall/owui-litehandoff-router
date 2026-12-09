@@ -12,8 +12,10 @@ class TerminalBindingTest(unittest.TestCase):
         meta = {"terminalId": " native ", "capabilities": {"terminal": True},
                 "lite_handoff": {"terminal_id": "legacy"}}
         self.assertEqual(terminal_binding(self.model(meta)), "native")
+        self.assertEqual(terminal_binding(self.model({**meta, "machineId": " machine "})), "machine")
         for value in ("", "  ", None):
             self.assertIsNone(terminal_binding(self.model({**meta, "terminalId": value})))
+            self.assertIsNone(terminal_binding(self.model({**meta, "machineId": value})))
         meta["capabilities"]["terminal"] = False
         self.assertIsNone(terminal_binding(self.model(meta)))
 
@@ -36,7 +38,7 @@ class TerminalBindingTest(unittest.TestCase):
         self.assertEqual(terminal_binding(model), "terminal-a")
         self.assertEqual(model, original)
 
-    def test_invalid_types_and_disabled_capability_are_configuration_errors(self):
+    def test_invalid_types_are_configuration_errors(self):
         for settings in (None, [], "terminal-a", False):
             with self.assertRaisesRegex(ValueError, "object"):
                 terminal_binding(self.model({"lite_handoff": settings}))

@@ -1,6 +1,6 @@
 # Development
 
-Целевая среда: Open WebUI **0.13.3**, Python 3.11 или 3.12. Runtime
+Целевая среда: Open WebUI **0.13.5**, Python 3.11 или 3.12. Runtime
 использует стандартную библиотеку и библиотеки установленного OWUI;
 дополнительный сервис и библиотеки оркестрации не требуются.
 
@@ -36,7 +36,7 @@ Native runner использует отдельную БД `.native-data/helpers
 `--data-root /tmp/lhr-native` задаёт только тестовую директорию БД.
 Smoke проверяет версию, модель, payload, filter, binder, standalone exports
 и настоящий MCP transport. Полная suite дополнительно проверяет
-Tools/Skills/terminal, историю, native streaming Tool loop и parallel dispatch.
+Tools/Skills/terminal, историю, native streaming Tool loop и передачу одному агенту.
 HTTP/browser приёмка описана в [tools/README.md](../tools/README.md).
 
 Сборка offline-комплекта Router не устанавливает зависимости:
@@ -46,11 +46,11 @@ python3 tools/build_functions.py
 python3 tools/build_functions.py --destination /tmp/lhr-exports
 ```
 
-В destination — ровно две `.py` Functions для 0.13.3. Python API —
+В destination — ровно две `.py` Functions для 0.13.5. Python API —
 `build(destination=None)`. Выбора версии, `ReleaseProfile` и legacy exports нет.
 Unit export checks проверяют воспроизводимость, совпадение `dist/` с исходниками,
 отсутствие конфликтующих inlined symbols и холодный импорт без checkout.
-Native export checks загружают собранные файлы с настоящими API OWUI 0.13.3.
+Native export checks загружают собранные файлы с настоящими API OWUI 0.13.5.
 Установка и rollback описаны в [setup.md](setup.md).
 
 ## Комплект автора routing Skills
@@ -95,13 +95,4 @@ raise SystemExit(not result.wasSuccessful())
 PY
 ```
 
-Локальная проверка 2026-11-13: unit suite и отдельные контракты помощника
-проходят; полный native runner не проходит на установленной сборке OWUI,
-которая сообщает `0.0.0` и имеет несовпадения API/MCP с тестами Router.
-Этот прогон не устанавливает совместимость всего Router с официальной 0.13.3.
-
-Специализированный `delegate_task` использует штатный dispatch OWUI 0.13.3:
-`process_chat_response` запускает вызовы этого имени через `asyncio.gather`
-и сам связывает outputs с исходными call IDs. ID не передаётся callable.
-Native contract `test_native_delegate_dispatch_owns_parallelism_and_call_ids`
-проверяет перекрытие двух одинаковых назначений и оба сохранённых call IDs.
+Результаты проверок на точной версии платформы приведены в [отчёте 0.13.5](single-route-0135-acceptance.md).

@@ -3,26 +3,20 @@
 import inspect
 
 
-async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None, intercept=None, observe=None):
+async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None):
     function = tool["callable"]
     original = getattr(function, "__function__", function)
     extra = getattr(function, "__extra_params__", None)
     signature = inspect.signature(original)
     pinned = {key: value for key, value in (pinned or {}).items() if key in signature.parameters}
-    if (check is None and resolve is None and intercept is None and not pinned
+    if (check is None and resolve is None and not pinned
             and (messages is None or "__messages__" not in signature.parameters)):
         return tool
 
-    async def invoke(*args, **kwargs):
+    async def protected(*args, **kwargs):
         kwargs.update(pinned)
         if messages is not None and "__messages__" in signature.parameters:
             kwargs["__messages__"] = messages
-        if intercept is not None:
-            arguments = signature.bind_partial(*args, **kwargs)
-            arguments.apply_defaults()
-            intercepted = await intercept(arguments.arguments)
-            if intercepted is not None:
-                return intercepted
         if check is not None:
             arguments = signature.bind_partial(*args, **kwargs).arguments
             await check(arguments)
@@ -32,19 +26,6 @@ async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, re
             kwargs.update({key: value for key, value in overrides.items() if key in signature.parameters})
         result = original(*args, **kwargs)
         return await result if inspect.isawaitable(result) else result
-
-    async def protected(*args, **kwargs):
-        if observe is None:
-            return await invoke(*args, **kwargs)
-        arguments = signature.bind_partial(*args, **kwargs)
-        arguments.apply_defaults()
-        try:
-            result = await invoke(*args, **kwargs)
-        except Exception:
-            await observe(arguments.arguments, None)
-            raise
-        await observe(arguments.arguments, result)
-        return result
 
     protected.__name__ = getattr(original, "__name__", "tool")
     protected.__signature__ = signature

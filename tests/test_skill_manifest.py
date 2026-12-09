@@ -4,7 +4,6 @@ import unittest
 from unittest.mock import AsyncMock
 
 from lite_handoff_router.skills import manifest, routing_guidance
-from lite_handoff_router.parallel import parallel_tool
 from lite_handoff_router.protocol import delegate_tool
 
 
@@ -24,12 +23,10 @@ class SkillManifestTest(unittest.IsolatedAsyncioTestCase):
         adapter.skill.assert_not_awaited()
         state = {"registry": registry}
         ordinary = delegate_tool(None, None, None, None, state)
-        parallel = parallel_tool(None, None, None, None, state, {})
         self.assertEqual(ordinary["spec"]["parameters"]["properties"]["agent_id"]["enum"], list(registry))
-        self.assertEqual(parallel["spec"]["parameters"]["properties"]["agent_id"]["enum"], list(registry))
         guidance = routing_guidance()
         for phrase in ("read_routing_profile(agent_id=...)", "next_offset", "same agent_id",
-                       "If reading fails", "lite_delegate or any delegate_task"):
+                       "If reading fails", "Before lite_delegate"):
             self.assertIn(phrase, guidance)
 
     async def test_router_catalogs_are_ordered_and_routing_ids_are_not_duplicated(self):

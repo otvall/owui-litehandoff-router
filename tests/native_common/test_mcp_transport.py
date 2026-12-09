@@ -55,7 +55,9 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
                 if self.server_task.done(): self.server_task.result()
                 await asyncio.sleep(.01)
         self.app=FastAPI(); self.app.state.redis=None
-        self.app.state.oauth_client_manager=SimpleNamespace(get_oauth_token=AsyncMock(side_effect=lambda uid,sid:{'access_token':'oauth-'+uid}))
+        self.app.state.oauth_client_manager = SimpleNamespace(get_oauth_token=AsyncMock(
+            side_effect=lambda uid, sid, *, force_refresh=False: {"access_token": "oauth-" + uid}
+        ))
         self.sid='native-'+uuid4().hex[:10]
         self.connection={'type':'mcp','info':{'id':self.sid},'url':f'http://127.0.0.1:{self.port}/mcp',
             'auth_type':'session','headers':{'X-Actor':'{{USER_ID}}'},'config':{'enable':True,
@@ -339,11 +341,11 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
                     if scenario!='stop':
                         self.assertIn('Expected',str(outcome))
 
-    async def test_cancelled_worker_does_not_close_other_actor_and_close_is_repeatable(self):
+    async def test_cancelled_request_does_not_close_other_actor_and_close_is_repeatable(self):
         sessions={}
         release=asyncio.Event()
 
-        async def worker(actor):
+        async def run_request(actor):
             session=await self.open(actor)
             sessions[actor.id]=session
             if actor.id==self.one.id:
@@ -352,7 +354,7 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
                 return await session.call('identity',{'value':'survivor'})
 
-        one=asyncio.create_task(worker(self.one)); two=asyncio.create_task(worker(self.two))
+        one=asyncio.create_task(run_request(self.one)); two=asyncio.create_task(run_request(self.two))
         await asyncio.wait_for(self.started.wait(),5)
         while len(sessions)<2: await asyncio.sleep(0)
         one.cancel()
@@ -403,44 +405,3 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
             from lite_handoff_router.capabilities import close_mcp_sessions
             for request in requests:
                 await close_mcp_sessions(request.scope.get('lite_handoff_mcp',{}).values())
-
-    async def test_parallel_stop_and_deadline_close_real_mcp_transports(self):
-        import sys
-        from lite_handoff_router.parallel import run_registry
-        root=Path(__file__).resolve().parents[2]
-        with patch.object(sys,'path',[str(root),*sys.path]):
-            from tests.test_parallel import GroupAdapter, ParallelExecutionTest
-        support=ParallelExecutionTest()
-        for deadline in (False,True):
-            with self.subTest(deadline=deadline):
-                request,metadata,state,user=support.setup_request(user=self.one)
-                if deadline: state['parallel']['timeout_seconds']=2
-                adapter=GroupAdapter()
-                delegate=adapter.native_delegate
-                sessions=[]
-
-                async def native_dispatch(req,actor,meta,task,file_ids):
-                    await delegate(req,actor,meta,task,file_ids)
-                    ticket=meta['chat_context']['lite_parallel_ticket']
-                    entry=run_registry(req)[ticket]
-                    session=await self.open(self.one)
-                    sessions.append(session)
-                    entry['scope'].setdefault('lite_handoff_mcp',{})[ticket]=session
-                    return await session.call('identity',{'value':ticket,'delay':60})
-
-                adapter.native_delegate=native_dispatch
-                seen_before=len(self.seen)
-                work=asyncio.create_task(support.invoke(adapter,request,metadata,state,user,
-                    [{'agent_id':'a','task':'MCP one'},{'agent_id':'b','task':'MCP two'}]))
-                if deadline:
-                    report=await asyncio.wait_for(work,5)
-                    self.assertEqual(report['status'],'timed_out')
-                else:
-                    async with asyncio.timeout(5):
-                        while len(self.seen)<seen_before+2: await asyncio.sleep(.01)
-                    work.cancel()
-                    with self.assertRaises(asyncio.CancelledError): await work
-                self.assertEqual(len(sessions),2)
-                self.assertTrue(all(s.task.done() for s in sessions))
-                self.assertEqual(run_registry(request),{})
-                self.assertEqual(len(self.seen)-seen_before,2)

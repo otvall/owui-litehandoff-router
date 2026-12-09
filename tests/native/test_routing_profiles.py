@@ -72,7 +72,7 @@ class NativeSharedReadersTest(unittest.IsolatedAsyncioTestCase):
         skill = await Skills.insert_new_skill(bob.id, SkillForm(id=shared, name=shared, files=files))
         await AccessGrants.grant_access("skill", shared, "user", owner.id, "read")
         separate = shared + "-legacy"
-        old = await Skills.insert_new_skill(owner.id, SkillForm(id=separate, name=separate, content="legacy profile"))
+        old = await Skills.insert_new_skill(owner.id, SkillForm(id=separate, name=separate, content="legacy profile: use lite_parallel"))
         adapter = OWUIAdapter()
         with self.assertRaises(Exception):
             await adapter.skill(shared, alice)
@@ -148,6 +148,8 @@ class NativeSharedReadersTest(unittest.IsolatedAsyncioTestCase):
         await AccessGrants.grant_access("skill", shared, "user", owner.id, "read")
         _, _, _, _, _, legacy_tools = await prepare(alice, legacy=True)
         legacy = legacy_tools[ROUTING_PROFILE_READER]["callable"]
+        self.assertNotIn("lite_parallel", legacy_tools)
+        self.assertNotIn("delegate_task", legacy_tools)
         self.assertIn("legacy", await legacy(agent_id=a))
         await Skills.update_skill_by_id(separate, SkillForm(
             id=separate, name=separate, content="changed text", expected_version_id=old.version_id,

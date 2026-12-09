@@ -12,12 +12,13 @@ from .context_policy import summary_model_id
 from .capabilities import MCP_CLOSE_TIMEOUT, bounded_tool_name
 from .native_context import scoped_knowledge_result
 from .history import context_handoff_key, handoff_evidence
-from .protocol import completed_pairs
+from .protocol import completed_pairs, restore_handoff_receipts
 from .prompt_usage import restore_prompt_usage
 from .registry import ids
-from .routing_trace import ROUTING_TRACE, routing_trace_signature
+from .routing_trace import ROUTING_TRACE, argument_digest, routing_trace_signature, trusted_routing_trace
 from .provider_errors import provider_error
 from .summary_response import SummaryGenerationError, summary_response_text
+from .terminals import is_machine_ref
 
 
 def as_dict(value):
@@ -32,12 +33,13 @@ def register_model_tool(registry, name, tool, namespace):
     registry[alias] = {**tool, "spec": {**deepcopy(tool["spec"]), "name": alias}}
 
 
-def saved_handoff_statuses(branch, convert):
+def saved_handoff_statuses(branch, convert, receipts=()):
     statuses = {}
     for message in branch:
         if message.get("role") != "assistant" or not isinstance(message.get("output"), list):
             continue
         converted = convert(deepcopy(message["output"]), raw=True)
+        restore_handoff_receipts(converted, receipts)
         markers = [handoff_evidence(converted[i]["tool_calls"][n], converted[r])
                    for i, n, r in completed_pairs(converted)]
         markers = [marker for marker in markers if marker]
@@ -64,7 +66,7 @@ class OWUIAdapter:
         selected = ids(body.get("skill_ids") or [])
         mentioned = sorted(extract_skill_ids_from_messages([current] if current else []))
         # Terminal Skills retain their native terminal scope and reader contract.
-        return [sid for sid in ids(selected + mentioned) if not sid.startswith("terminal:")]
+        return [sid for sid in ids(selected + mentioned) if not is_machine_ref(sid)]
 
     async def historical_handoff_statuses(self, request, metadata, state, user):
         """Read terminal evidence from this saved branch, never from client metadata."""
@@ -85,7 +87,7 @@ class OWUIAdapter:
             if summary_model_id(state):
                 resume = getattr(getattr(request, "state", None), "tool_approval_resume", None)
                 restore_prompt_usage(state, branch, resume=resume)
-            return saved_handoff_statuses(branch, convert_output_to_messages)
+            return saved_handoff_statuses(branch, convert_output_to_messages, state.get("saved_handoffs"))
         except Exception as error:
             logging.getLogger(__name__).warning("Historical terminal evidence unavailable (%s)", type(error).__name__)
             return {}
@@ -104,6 +106,8 @@ class OWUIAdapter:
 
     async def native_resume_context(self, request, metadata, state, user):
         approval = getattr(request.state, "tool_approval_resume", None)
+        if state.get("verified_approval"):
+            approval = (state["chat_id"], state["message_id"], state["verified_approval"])
         if (user.id != state["user_id"] or not isinstance(approval, (tuple, list)) or len(approval) != 3
                 or tuple(approval[:2]) != (state["chat_id"], metadata.get("assistant_message_id"))
                 or metadata.get("tool_approval_resume") != approval[2]
@@ -388,50 +392,74 @@ class OWUIAdapter:
             connection, request, actor, server_id=server_id, metadata=metadata)
 
     async def terminal_access(self, request, identifier, owner):
-        from open_webui.utils import tools
+        from open_webui.utils import machines, tools
 
-        connections = await tools.Config.get("terminal_server.connections", []) or []
+        if not self.servers_enabled():
+            raise ValueError("Required model terminal unavailable: " + identifier)
+        if identifier.startswith("template:"):
+            connection, _ = await machines.template_connection(owner, identifier)
+            return connection
+        if identifier.startswith("tether:"):
+            from open_webui.utils.tether import get_machine_connections
+            connections = await get_machine_connections(owner, include_templates=False)
+        else:
+            connections = await tools.Config.get("machines.connections", []) or []
         connection = next((c for c in connections if c.get("id") == identifier), None)
         groups = await self.member_groups(owner)
-        if (not self.servers_enabled() or not connection or not connection.get("enabled", True)
+        if (not connection or not connection.get("enabled", True)
                 or not await tools.has_connection_access(owner, connection, groups)):
             raise ValueError("Required model terminal unavailable or denied: " + identifier)
+        if machines.is_terminal_orchestrator(connection):
+            raise ValueError("Select a machine template: " + identifier)
         return connection
 
-    async def terminal_server(self, request, identifier, owner, metadata):
-        from open_webui.utils import tools
-        from open_webui.utils.terminals import (
-            terminal_context_available, terminal_context_config, terminal_context_id, get_terminal_server_url)
+    async def terminal_server(self, request, identifier, owner, actor, metadata):
+        from open_webui.utils import machines, tools
 
         connection = await self.terminal_access(request, identifier, owner)
-        context_id = terminal_context_id(connection, metadata, "chat")
-        context = terminal_context_config(connection, "chat")
-        if not terminal_context_available(connection, "chat") or (
-                isinstance(context, dict) and context.get("context_id") == "chat_id" and not context_id):
-            raise ValueError("Model terminal requires an available saved chat context: " + identifier)
-        data = next((s for s in await tools.get_terminal_servers(request) if s.get("id") == identifier), None)
+        if connection.get("owner_id") and connection["owner_id"] != actor.id:
+            raise ValueError("Personal machine belongs to a different execution user")
+        if identifier.startswith("template:") or owner.id == actor.id:
+            connection = await machines.find_machine_connection(actor, identifier, metadata, request=request)
+            if not connection or connection.get("instance_user_id", actor.id) != actor.id:
+                raise ValueError("Machine is unavailable in the execution user's context: " + identifier)
+            if (connection.get("scope") == "chat"
+                    and (connection.get("machine_context") or {}).get("chat_id") != metadata.get("chat_id")):
+                raise ValueError("Machine resolved outside the current chat context: " + identifier)
+
+        headers, cookies = await self.terminal_headers(request, identifier, connection, actor, metadata)
+        url = machines.get_machine_url(connection)
+        if connection.get("owner_id") == actor.id:
+            service = connection.get("service", "open_terminal")
+            openapi = await tools.get_tool_server_data(url.rstrip("/") + "/openapi.json",
+                                                       {"X-User-Id": actor.id}, service=service)
+            data = {"openapi": openapi, "specs": tools.convert_openapi_to_tool_payload(openapi), "service": service}
+        elif connection.get("template_id"):
+            openapi = await tools.get_tool_server_data(url.rstrip("/") + "/openapi.json", headers)
+            data = {"openapi": openapi, "specs": tools.convert_openapi_to_tool_payload(openapi)}
+        else:
+            data = next((server for server in await tools.get_machines(request)
+                         if server.get("id") == identifier and server.get("url") == url), None)
         if not data or not data.get("specs"):
             raise ValueError("Required model terminal has no available Tools: " + identifier)
-        return connection, {**data, "url": get_terminal_server_url(connection)}, context_id
+        return connection, {**data, "url": url}, headers, cookies
 
-    async def terminal_headers(self, request, identifier, connection, actor, metadata, context_id):
-        from open_webui.utils.terminals import TERMINAL_CONTEXT_HEADER
+    async def terminal_headers(self, request, identifier, connection, actor, metadata):
+        from open_webui.utils.machines import machine_headers
 
         auth = connection.get("auth_type", "bearer")
         if auth not in {"bearer", "session", "system_oauth", "none"}:
             raise ValueError("Unsupported terminal authorization: " + str(auth))
         headers, cookies = await self.server_headers(
             request, connection, actor, identifier, metadata, require_user_auth=True)
-        headers.update({"Content-Type": "application/json", "X-User-Id": actor.id})
-        # A connection's custom headers cannot override trusted execution routing.
         for name in list(headers):
-            if name.lower() in {"x-user-id", "x-session-id", TERMINAL_CONTEXT_HEADER.lower()}:
+            if name.lower().startswith(("x-machine-", "x-terminal-", "x-workspace-")) or name.lower() in {
+                    "x-user-id", "x-session-id"}:
                 headers.pop(name)
-        headers["X-User-Id"] = actor.id
+        headers.update(machine_headers(connection))
+        headers.update({"Content-Type": "application/json", "X-User-Id": actor.id})
         if metadata.get("chat_id"):
             headers["X-Session-Id"] = metadata["chat_id"]
-        if context_id:
-            headers[TERMINAL_CONTEXT_HEADER] = context_id
         return headers, cookies
 
     async def terminal_tools(self, request, identifier, owner, extra):
@@ -439,23 +467,32 @@ class OWUIAdapter:
 
         actor = await self.user(extra["__user__"]["id"])
         metadata = {key: extra.get("__metadata__", {}).get(key) for key in ("chat_id", "message_id")}
-        connection, data, context_id = await self.terminal_server(request, identifier, owner, metadata)
-        headers, cookies = await self.terminal_headers(request, identifier, connection, actor, metadata, context_id)
+        metadata["machine_id"] = identifier
+        metadata["model_id"] = (extra.get("__model__") or {}).get("id")
+        connection, data, headers, cookies = await self.terminal_server(request, identifier, owner, actor, metadata)
+        service = data.get("service", "open_terminal")
         if (connection.get("config") or {}).get("working_directory_context", True):
-            cwd, prompt = await asyncio.gather(tools.get_terminal_cwd(data["url"], headers, cookies),
-                                              tools.get_terminal_system_prompt(data["url"], headers, cookies))
+            cwd, prompt = await asyncio.gather(tools.get_machine_cwd(data["url"], headers, cookies, service),
+                                              tools.get_machine_system_prompt(data["url"], headers, cookies, service))
         else:
-            cwd, prompt = None, await tools.get_terminal_system_prompt(data["url"], headers, cookies)
+            cwd, prompt = None, await tools.get_machine_system_prompt(data["url"], headers, cookies, service)
+
+        verify_binding = extra.get("__verify_terminal_binding__")
 
         def operation(name):
             async def invoke(**kwargs):
                 current_owner = await self.user(owner.id)
-                current, current_data, context = await self.terminal_server(request, identifier, current_owner, metadata)
-                if not any(s.get("name") == name for s in current_data.get("specs", [])):
-                    raise ValueError("Model terminal Tool is no longer available: " + name)
                 current_actor = await self.user(actor.id)
-                fresh_headers, fresh_cookies = await self.terminal_headers(
-                    request, identifier, current, current_actor, metadata, context)
+                _, current_data, fresh_headers, fresh_cookies = await self.terminal_server(
+                    request, identifier, current_owner, current_actor, metadata)
+                if not any(spec.get("name") == name for spec in current_data["specs"]):
+                    raise ValueError("Model terminal Tool is no longer available: " + name)
+                if verify_binding is not None:
+                    authority = await verify_binding()
+                    if authority.id != owner.id:
+                        raise ValueError("Machine resource authority changed before execution")
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError
                 if name == "display_file":
                     kwargs.pop("page", None)
                 return await tools.execute_tool_server(url=current_data["url"], headers=fresh_headers,
@@ -473,7 +510,7 @@ class OWUIAdapter:
                 tools.get_builtin_tool_spec(tools.display_file) if name == "display_file" else deepcopy(spec))
             if name == "run_command" and cwd:
                 schema["description"] = schema.get("description", "") + "\n\nThe current working directory is: " + cwd
-            result[name] = {"tool_id": "terminal:" + identifier, "type": "terminal", "spec": schema,
+            result[name] = {"tool_id": "machine:" + identifier, "type": "terminal", "spec": schema,
                             "callable": await self.bind(operation(name), {})}
         if not result:
             raise ValueError("Required model terminal has no permitted server Tools: " + identifier)
@@ -574,26 +611,6 @@ class OWUIAdapter:
         )
         return body
 
-    async def parallel_reason(self, request, metadata, user):
-        from open_webui.models.chats import Chats
-        from open_webui.models.config import Config
-
-        try:
-            UUID(str(metadata.get("chat_id", "")))
-        except ValueError:
-            return "Parallel tasks require a saved chat"
-        if not await Config.get("subagents.enable", False):
-            return "Parallel tasks require subagents.enable in OWUI"
-        if metadata.get("params", {}).get("tool_approval_mode", "full") != "full":
-            return "Parallel tasks cannot resume tool approval pauses; use a supported approval policy"
-        parent = await Chats.get_chat_by_id(metadata["chat_id"])
-        if not parent or parent.user_id != user.id or (parent.meta or {}).get("internal"):
-            return "Parallel tasks require an owned saved main chat"
-        message = await Chats.get_message_by_id_and_message_id(parent.id, metadata.get("message_id"))
-        if not message or message.get("done") is True:
-            return "Parallel tasks require an active parent message"
-        return None
-
     async def file(self, file_id, user):
         import asyncio
         from pathlib import Path
@@ -602,54 +619,105 @@ class OWUIAdapter:
 
         try:
             UUID(str(file_id))
-            row = await get_file_by_id(file_id, user=user, db=None)
-            path = await asyncio.to_thread(Storage.get_file, row.path) if row.path else None
+            row = as_dict(await get_file_by_id(file_id, user=user, db=None))
+            path = await asyncio.to_thread(Storage.get_file, row["path"]) if row.get("path") else None
             if not path or not Path(path).is_file():
                 raise ValueError("Original upload is missing")
         except Exception as error:
             raise ValueError("OWUI file unavailable or denied: " + str(file_id)) from error
-        return {"type": "file", "id": row.id, "name": (row.meta or {}).get("name") or row.filename,
-                "url": "/api/v1/files/" + row.id + "/content"}
+        return {"type": "file", "id": row["id"], "name": (row.get("meta") or {}).get("name") or row["filename"],
+                "url": "/api/v1/files/" + row["id"] + "/content"}
 
-    async def native_delegate(self, request, user, metadata, task, file_ids):
-        from open_webui.utils.subagents import delegate
-
-        return await delegate(task, "", False, request=request, user_data=user.model_dump(),
-                              metadata=metadata, file_ids=file_ids,
-                              parent_chat_id=metadata["chat_id"],
-                              parent_message_id=metadata["message_id"])
-
-    async def child(self, child_id, user):
+    async def saved_handoff_receipts(self, state, user):
+        from open_webui.env import WEBUI_SECRET_KEY
         from open_webui.models.chats import Chats
+        from open_webui.utils.chat_id import is_saved_chat_id
+        from open_webui.utils.misc import get_message_list
 
-        chat = await Chats.get_accessible_chat_by_id(child_id, user)
-        return as_dict(chat) if chat else None
+        chat_id = state["chat_id"]
+        if not is_saved_chat_id(chat_id) or not state.get("user_message_id"):
+            return []
+        chat = await Chats.get_accessible_chat_by_id(chat_id, user)
+        if not chat:
+            return []
+        branch = await Chats.get_messages_map_by_chat_id(chat_id)
+        result = []
+        for message in get_message_list(branch or {}, state["user_message_id"]):
+            trace = trusted_routing_trace(message, chat_id, message.get("id"), WEBUI_SECRET_KEY)
+            if trace and trace.get("handoff"):
+                result.append(trace["handoff"])
+        return result
 
-    async def child_message(self, child_id, message_id, user):
+    def stage_approval(self, request, state):
+        from open_webui.env import WEBUI_SECRET_KEY
+
+        from open_webui.utils.tool_calling import prepare_tool_call
+
+        trace = deepcopy(state["routing_trace"])
+        batch = {c["id"]: c for c in state["audit"] if c["generation"] == state["generation"]}
+        tools = request.scope["lite_handoff_metadata"]["tools"]
+        for saved in trace["approval"]["calls"]:
+            entry = batch[saved["id"]]
+            tool = tools.get(entry["name"]) or {}
+            call = {"arguments": json.dumps(entry["arguments"], ensure_ascii=False)}
+            error = prepare_tool_call(call, (tool.get("spec") or {}).get("parameters"),
+                                      display_labels=tool.get("display_labels", False),
+                                      approval_review=tool.get("approval_review", False))
+            if not error:
+                saved["normalized_digest"] = argument_digest(json.loads(call["arguments"]))
+        record = {"trace": trace, "signature": routing_trace_signature(
+            trace, state["chat_id"], state["message_id"], WEBUI_SECRET_KEY)}
+        request.scope["lite_handoff_metadata"].setdefault("tool_approval", {})[ROUTING_TRACE] = record
+
+    async def restore_approval(self, request, metadata, state, user):
+        from open_webui.env import WEBUI_SECRET_KEY
         from open_webui.models.chats import Chats
+        from open_webui.utils.tool_approval import pending_tool_calls
 
-        if not await Chats.get_accessible_chat_by_id(child_id, user):
-            return None
-        return await Chats.get_message_by_id_and_message_id(child_id, message_id)
-
-    async def children(self, parent_id, user):
-        from open_webui.models.chats import Chats
-
-        return await Chats.get_internal_chat_ids_by_parent_id(parent_id, user.id)
-
-    async def correlate_child(self, child_id, user, correlation):
-        from open_webui.models.chats import Chats
-
-        async with Chats._chat_transaction(child_id) as (_, row):
-            if row is None or row.user_id != user.id or (row.meta or {}).get("internal") is not True:
-                raise ValueError("Internal execution chat is unavailable")
-            row.meta = {**(row.meta or {}), "lite_parallel": deepcopy(correlation)}
-
-    async def stop_child(self, request, child_id, user):
-        from open_webui.main import stop_tasks_by_chat_id_endpoint
-
-        if await self.child(child_id, user):
-            await stop_tasks_by_chat_id_endpoint(request, child_id, user=user)
+        chat_id, mid = state["chat_id"], state["message_id"]
+        path = f"/api/v1/chats/{chat_id}/messages/{mid}/resolve"
+        if (request.scope.get("method") != "POST" or request.scope.get("path") != path
+                or metadata.get("assistant_message_id") != mid):
+            raise ValueError("Invalid native tool approval request")
+        chat = await Chats.get_accessible_chat_by_id(chat_id, user, permission="write")
+        message = await Chats.get_message_by_id_and_message_id(chat_id, mid) if chat else None
+        trace = trusted_routing_trace(message or {}, chat_id, mid, WEBUI_SECRET_KEY)
+        checkpoint = (trace or {}).get("approval") or {}
+        if (not trace or trace["router_id"] != state["router_id"] or checkpoint.get("user_id") != user.id
+                or not state.get("user_message_id") or state["user_message_id"] != checkpoint.get("user_message_id")
+                or message.get("parentId") != state["user_message_id"]):
+            raise ValueError("Missing or stale server approval record")
+        target = checkpoint["agent_id"]
+        if target and target not in state["registry"]:
+            raise ValueError("Selected agent is no longer available")
+        output = message.get("output") or []
+        expected = {c["id"]: c for c in checkpoint["calls"]}
+        if not expected or any(c.get("call_id") not in expected for c in pending_tool_calls(output)):
+            raise ValueError("Invalid pending Tool batch")
+        audit = []
+        for item in output:
+            call_id = item.get("call_id") or item.get("id")
+            if item.get("type") != "function_call" or call_id not in expected:
+                continue
+            arguments = json.loads(item["arguments"]) if isinstance(item["arguments"], str) else item["arguments"]
+            saved = expected[call_id]
+            if (item.get("name") != saved["name"]
+                    or argument_digest(arguments) not in {saved["digest"], saved.get("normalized_digest")}):
+                raise ValueError("Approved Tool differs from the observed call")
+            audit.append({"id": call_id, "name": saved["name"], "arguments": arguments,
+                          "generation": checkpoint["generation"],
+                          "executor": {"kind": "agent", "agent_id": target} if target else {"kind": "router"}})
+        if sorted(c["id"] for c in audit) != sorted(expected):
+            raise ValueError("Incomplete approval evidence")
+        state.update(verified_approval=metadata["tool_approval_resume"], active_agent=target, phase="agent" if target else "router", generation=checkpoint["generation"],
+                     audit=audit, routing_trace=trace, router_llm=checkpoint["router_llm"],
+                     chat_terminal_id=checkpoint["chat_machine"], chat_skill_ids=checkpoint["chat_skills"])
+        if trace.get("handoff"):
+            state.setdefault("saved_handoffs", []).append(trace["handoff"])
+            restore_handoff_receipts(state["source"], [trace["handoff"]])
+        if metadata["tool_approval_resume"] == "tools":
+            state["approved_tools"] = {c["name"]: expected[c["call_id"]]["tool_id"]
+                                       for c in pending_tool_calls(output)}
 
     async def save_routing_trace(self, state, user):
         chat_id, message_id = state["chat_id"], state["message_id"]
