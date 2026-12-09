@@ -35,7 +35,11 @@ async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, re
             return await result if inspect.isawaitable(result) else result
 
         if execute is not None:
-            return await execute(signature.bind_partial(*args, **kwargs).arguments, run)
+            arguments = signature.bind_partial(*args, **kwargs).arguments
+            for parameter in signature.parameters.values():
+                if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+                    arguments.update(arguments.pop(parameter.name, {}))
+            return await execute(arguments, run)
         return await run()
 
     async def protected(*args, **kwargs):

@@ -32,6 +32,22 @@ class NativeAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await updated(value="3"), (3, ["new"], ["file"]))
         self.assertIs(updated.__function__, operation)
 
+    async def test_execution_guard_receives_terminal_arguments_after_native_refresh(self):
+        from lite_handoff_router.binding import bind_tool_context
+
+        async def operation(**kwargs):
+            return kwargs
+
+        async def execute(arguments, run):
+            self.assertEqual(arguments, {"command": "pwd"})
+            return await run()
+
+        adapter = OWUIAdapter()
+        initial = await adapter.bind(operation, {})
+        tool = await bind_tool_context(adapter, {"callable": initial, "spec": {}}, None, execute=execute)
+        refreshed = await adapter.refresh(tool["callable"], {})
+        self.assertEqual(await refreshed(command="pwd"), {"command": "pwd"})
+
     async def test_pinned_context_survives_real_refresh_while_files_are_updated(self):
         from lite_handoff_router.binding import bind_tool_context
 
