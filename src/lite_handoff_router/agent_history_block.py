@@ -40,6 +40,8 @@ def pack_agent_history(messages, state, current_question, *, covered_turns=0):
     if current is None:
         return
     first = 1 if messages[0].get("role") == "system" else 0
+    if current and state.get("stage_packet") == messages[current - 1]:
+        current -= 1
     past = messages[first:current]
     if not past:
         return
@@ -52,7 +54,8 @@ def pack_agent_history(messages, state, current_question, *, covered_turns=0):
     pairs = completed_pairs(past)
     if any(native_record(state, past[i]["tool_calls"][n], past[r]) for i, n, r in pairs):
         return
-    exchanges = analyze(source[:boundary], current_boundary=boundary, audit=state.get("audit", ()))
+    exchanges = analyze(source[:boundary], current_boundary=boundary, audit=state.get("audit", ()),
+                        saved_call_ids=state.get("saved_call_ids"))
     authors = {exchange.turn: marker["agent_id"]
                for exchange, marker in historical_handoffs(source, exchanges, boundary)}
     historical_users = [m for m in past if actual_user(m)]

@@ -151,7 +151,8 @@ def shared_turns(state):
     messages = state["source"]
     boundary = state["user_boundary"]
     starts = [index for index, message in enumerate(messages[:boundary]) if actual_user(message)]
-    exchanges = analyze(messages, current_boundary=boundary, audit=state["audit"])
+    exchanges = analyze(messages, current_boundary=boundary, audit=state["audit"],
+                        saved_call_ids=state.get("saved_call_ids"))
     tool_activity, omitted_calls = shared_tool_activity(state, exchanges, boundary)
     # Keep visible dialogue while removing confirmed Router handoff chatter.
     content, packets = agent_dialogue(state, None, exchanges, boundary)
@@ -234,7 +235,8 @@ class SharedSummary:
         await emit_context_status(self.emitter, description, done=done, error=error, action=action)
 
     def eligible_boundaries(self, messages):
-        users = [i for i, m in enumerate(messages) if actual_user(m)]
+        packet = self.state.get("stage_packet")
+        users = [i for i, m in enumerate(messages) if actual_user(m) and m != packet]
         guard = self.state.get("shared_summary_unchanged_turns")
         protected = self.state.get("shared_summary_protected", ())
         # A destination filter may rewrite user messages. Match the whole candidate
@@ -251,7 +253,10 @@ class SharedSummary:
                 return boundaries, f"Ход {count} содержит защищённый штатный контекст Open WebUI."
             if messages[users[count]].get("content") != turn["next_user"].get("content"):
                 return boundaries, f"Вопрос после хода {count} отличается от исходного."
-            boundaries[count] = (users[0], users[count])
+            end = users[count]
+            if end and packet and messages[end - 1] == packet:
+                end -= 1
+            boundaries[count] = (users[0], end)
         return boundaries, None
 
     async def load(self, draft=None):

@@ -61,7 +61,7 @@ class Tools:
     async def agent_lookup(self, __request__, __messages__: list, __files__: list) -> str:
         __request__.app.state.agent_contexts.append({"messages":copy.deepcopy(__messages__),
                                                      "files":copy.deepcopy(__files__)})
-        return "AGENT_LOOKUP_RESULT"
+        return getattr(__request__.app.state, "lookup_result", "AGENT_LOOKUP_RESULT")
 '''
         tool, _, source = await load_tool_module_by_id(tool_id, tool_content)
         await Tools.insert_new_tool(self.user.id, ToolForm(id=tool_id, name=tool_id, content=tool_content, meta={}),
@@ -84,6 +84,7 @@ class Tools:
             if name == "router_preparation":
                 source.AGENTS = {self.agent: self.route}
                 self.preparation = module
+                self.preparation_source = source
             else:
                 await Functions.update_function_valves_by_id(identifier, {"orchestrator_model_id": self.router_llm})
         for identifier, base, system, meta in (

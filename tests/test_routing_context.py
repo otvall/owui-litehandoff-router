@@ -91,6 +91,7 @@ class HistoricalContextTest(unittest.TestCase):
         fixture = json.loads((Path(__file__).parent / "fixtures/owui_0123_grouped.json").read_text())
         source = fixture["messages"] + [{"role": "user", "content": "next"}]
         state = {"source": source, "user_boundary": len(source) - 1, "audit": []}
+        state["saved_call_ids"] = fixture["saved_call_ids"]
         view = router_projection(state, set(), set())
         nested = packets(view)[0]["tool_results"]
         self.assertEqual([r["result"] for r in nested], ["AGENT_RESULT_42"])

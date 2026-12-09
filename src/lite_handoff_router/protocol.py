@@ -13,14 +13,18 @@ SHARED_SUMMARY_PREFIX = "[Shared conversation summary]\n"
 
 
 def control_generation(state, name, arguments):
-    if state.get("active_agent"):
+    if state.get("stopped"):
+        raise ValueError("Ход остановлен.")
+    agent = state.get("active_agent")
+    if agent and name != "return_to_router":
         raise ValueError("Nested delegation is disabled")
     calls = [c for c in state.get("audit", []) if c.get("generation") == state.get("generation")]
     if not calls:
         raise ValueError("Cannot verify " + name + ": no Tool calls were observed in its actual generation")
     if len(calls) != 1:
         raise ValueError(name + " must be the only Tool call in its actual generation")
-    if not calls[0].get("id") or calls[0].get("name") != name or calls[0].get("executor") != {"kind": "router"}:
+    executor = {"kind": "agent", "agent_id": agent} if agent else {"kind": "router"}
+    if not calls[0].get("id") or calls[0].get("name") != name or calls[0].get("executor") != executor:
         raise ValueError(name + " does not match the observed Router Tool call")
     observed = calls[0].get("arguments")
     # OWUI strips its display fields and the legacy task argument before invocation.
@@ -33,22 +37,34 @@ def control_generation(state, name, arguments):
 
 def delegate_tool(adapter, request, user, metadata, state):
     """Build a request-local native Tool; no Workspace Tool upload is needed."""
-    async def lite_delegate(agent_id: str) -> str:
+    stage_count = len(state.get("stages", []))
+    async def lite_delegate(agent_id: str, mode=None, objective=None) -> str:
         actor = await adapter.user(user.id)
         current = require(request, metadata, actor.id)
-        if current is not state:
+        if current is not state or stage_count != len(state.get("stages", [])):
             raise ValueError("Stale delegate request context")
         target = agent_id if agent_id in state["registry"] else None
         try:
-            call_id = control_generation(current, "lite_delegate", {"agent_id": agent_id})
-            result = await delegate(adapter, request, actor, current, agent_id, call_id=call_id)
+            arguments = {"agent_id": agent_id}
+            if mode is not None:
+                arguments["mode"] = mode
+            if objective is not None:
+                arguments["objective"] = objective
+            call_id = control_generation(current, "lite_delegate", arguments)
+            if mode not in (None, "final", "intermediate") or (
+                    mode == "intermediate" and not (isinstance(objective, str) and objective.strip())):
+                raise ValueError("An intermediate assignment requires a nonempty objective and valid mode")
+            if state.get("max_handoffs_per_turn", 1) == 1 and len(arguments) != 1:
+                raise ValueError("Sequential assignments are disabled")
+            result = await delegate(adapter, request, actor, current, agent_id, call_id=call_id,
+                                    arguments=arguments)
         except Exception:
             await record_routing_event(adapter, state, actor, "handoff", "rejected", target)
             raise
         await record_routing_event(adapter, state, actor, "handoff", "accepted", target)
         return result
 
-    return {
+    tool = {
         "spec": {
             "name": "lite_delegate",
             "description": (
@@ -68,6 +84,14 @@ def delegate_tool(adapter, request, user, metadata, state):
         },
         "callable": lite_delegate,
     }
+    if state.get("max_handoffs_per_turn", 1) > 1:
+        tool["spec"]["description"] = (
+            "Call alone. Choose a final agent for a direct answer, or an intermediate agent "
+            "with an objective. Wait for its result before choosing another agent.")
+        tool["spec"]["parameters"]["properties"].update(
+            mode={"type": "string", "enum": ["intermediate", "final"]},
+            objective={"type": "string", "description": "Specific objective of this stage."})
+    return tool
 
 
 def tool_image(message):
@@ -123,24 +147,98 @@ def completed_pairs(messages):
     return pairs
 
 
-async def delegate(adapter, request, user, state, agent_id, *, call_id=None):
+async def delegate(adapter, request, user, state, agent_id, *, call_id, arguments=None):
     if state["active_agent"]:
         raise ValueError("Nested delegation is disabled")
     if agent_id not in state["registry"]:
         raise ValueError("agent_id is not in the current permitted registry; use the exact Workspace Model ID")
     await adapter.model(request, agent_id, user)
     await check_routing_skill(adapter, request, user, state["router_id"], state["registry"][agent_id])
-    pending = {"__lite_delegate__": "v2", "agent_id": agent_id, "request_id": state["request_id"], "nonce": uuid4().hex}
-    state["pending_call_id"] = call_id
-    state["pending"].append(pending)
-    if call_id and state.get("routing_trace") is not None:
-        record = {"call_id": call_id, "receipt": pending}
-        state["routing_trace"]["handoff"] = record
-        state.setdefault("saved_handoffs", []).append(record)
-    state["phase"] = "pending-handoff"
-    if len(state["pending"]) != 1:
-        raise ValueError("Competing handoffs in one request are not supported")
-    return json.dumps(pending, ensure_ascii=False)
+    if len(state.get("stages", ())) >= state.get("max_handoffs_per_turn", 1):
+        raise ValueError("Handoff limit reached for this turn")
+    return reserve_transition(state, "lite_delegate", call_id, arguments or {"agent_id": agent_id})
+
+
+def reserve_transition(state, name, call_id, arguments):
+    existing = state.get("transition")
+    if existing:
+        if (existing["name"], existing["call_id"], existing["arguments"], existing["generation"]) == (
+                name, call_id, arguments, state["generation"]):
+            return json.dumps(existing["receipt"], ensure_ascii=False)
+        raise ValueError("Competing handoff transition")
+    stage = len(state.get("stages", [])) + int(name == "lite_delegate")
+    receipt = {"__lite_delegate__": "v3", "request_id": state["request_id"], "stage": stage,
+               "agent_id": arguments.get("agent_id", state["active_agent"]), "nonce": uuid4().hex}
+    state["transition"] = {"name": name, "call_id": call_id, "arguments": arguments,
+                           "generation": state["generation"], "receipt": receipt}
+    return json.dumps(receipt, ensure_ascii=False)
+
+
+def attachment_ids(files):
+    return [item["id"] for item in files or () if isinstance(item, dict)
+            and item.get("type", "file") == "file" and isinstance(item.get("id"), str)]
+
+
+def result_attachment_ids(result):
+    if isinstance(result, str):
+        result = object_value(result)
+    if isinstance(result, list):
+        return attachment_ids(result)
+    if isinstance(result, dict):
+        direct = attachment_ids([result]) if result.get("type") == "file" else []
+        return direct + attachment_ids(result.get("files"))
+    return []
+
+
+def return_tool(adapter, request, user, metadata, state, stage):
+    async def return_to_router(result: str, file_ids=None):
+        actor = await adapter.user(user.id)
+        if (require(request, metadata, actor.id) is not state or not state.get("stages")
+                or state["stages"][-1] is not stage or stage.get("returned")
+                or state["active_agent"] != stage["agent_id"] or stage["mode"] != "intermediate"):
+            raise ValueError("Stale intermediate stage")
+        arguments = {"result": result}
+        if file_ids is not None:
+            arguments["file_ids"] = file_ids
+        call_id = control_generation(state, "return_to_router", arguments)
+        if not isinstance(result, str) or not result.strip():
+            raise ValueError("A nonempty stage result is required")
+        if file_ids is not None and (not isinstance(file_ids, list) or not all(isinstance(f, str) for f in file_ids)):
+            raise ValueError("Invalid stage file IDs")
+        for file_id in file_ids or []:
+            known = set(state.get("input_file_ids", ()))
+            for prior in state["stages"]:
+                known.update(prior.get("file_ids", ()))
+            if file_id not in known:
+                raise ValueError("File is outside this stage")
+            await adapter.file(file_id, actor)
+        return reserve_transition(state, "return_to_router", call_id, arguments)
+    return {"spec": {"name": "return_to_router", "description": "Call alone to return your completed stage result to Router.",
+                     "parameters": {"type": "object", "additionalProperties": False, "required": ["result"],
+                                    "properties": {"result": {"type": "string"},
+                                                   "file_ids": {"type": "array", "items": {"type": "string"}}}}},
+            "callable": return_to_router}
+
+
+def confirmed_transition(state, messages):
+    pending = state.get("transition")
+    if not pending:
+        return None
+    current = messages[state["user_boundary"] + 1:]
+    matches = []
+    for i, n, r in completed_pairs(current):
+        call = current[i]["tool_calls"][n]
+        fn = call.get("function") or {}
+        args = object_value(fn.get("arguments"))
+        args = {k: v for k, v in args.items() if k not in {"task", "__approval__", "__labels__"}}
+        if (call.get("id") == pending["call_id"] and fn.get("name") == pending["name"]
+                and args == pending["arguments"]
+                and matching_receipt(current[r].get("content"), pending["receipt"], pending["call_id"])):
+            matches.append(r)
+    if len(matches) != 1:
+        raise ValueError("Incomplete or contradictory stage transition")
+    current[matches[0]]["content"] = json.dumps(pending["receipt"], ensure_ascii=False)
+    return pending
 
 
 def matching_receipt(content, expected, call_id):
@@ -174,34 +272,3 @@ def restore_handoff_receipts(messages, records):
                    and matching_receipt(messages[r].get("content"), record["receipt"], record["call_id"])]
         if len(matches) == 1:
             messages[r]["content"] = json.dumps(matches[0], ensure_ascii=False)
-
-
-def confirmed_target(state, messages):
-    if state["active_agent"]:
-        return state["active_agent"]
-    if not state["pending"]:
-        return None
-    current = messages[state.get("user_boundary", last_user(messages)) + 1:]
-    calls = [(i, n, call) for i, m in enumerate(current) for n, call in enumerate(m.get("tool_calls") or [])
-             if call.get("function", {}).get("name") == "lite_delegate"]
-    if len(state["pending"]) != 1 or len(calls) != 1:
-        raise ValueError("Ambiguous or competing delegate exchange")
-    expected = state["pending"][0]
-    matches = []
-    for index, ordinal, result_index in completed_pairs(current):
-        call = current[index]["tool_calls"][ordinal]
-        if call.get("function", {}).get("name") != "lite_delegate":
-            continue
-        arguments = object_value(call["function"].get("arguments"))
-        call_id = state.get("pending_call_id")
-        if call_id and call.get("id") != call_id:
-            continue
-        if (arguments.get("agent_id") == expected["agent_id"]
-                and matching_receipt(current[result_index].get("content"), expected, call_id)):
-            # Use canonical evidence for this request's history projection.
-            if isinstance(current[result_index].get("content"), str):
-                current[result_index]["content"] = json.dumps(expected, ensure_ascii=False)
-            matches.append(expected["agent_id"])
-    if len(matches) != 1:
-        raise ValueError("Incomplete or contradictory delegate Tool exchange")
-    return matches[0]

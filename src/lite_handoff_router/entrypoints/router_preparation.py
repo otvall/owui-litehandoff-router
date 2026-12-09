@@ -2,6 +2,7 @@
 
 from pydantic import ConfigDict, Field, field_validator
 
+from ..protocol import attachment_ids
 from ..owui_adapter import OWUIAdapter
 from ..registry import discover, ids
 from ..runtime import begin, require
@@ -19,11 +20,12 @@ class Filter:
         model_config = ConfigDict(strict=False)
 
         priority: int = 0
+        max_handoffs_per_turn: int = Field(default=1, ge=1, description="Maximum accepted agent assignments per user turn")
         base_tool_ids: list[str] = Field(default_factory=list)
         base_skill_ids: list[str] = Field(default_factory=list)
         routing_skill_id: str = Field(default="", description="Workspace Skill containing agents.json and profiles/.")
         @field_validator(
-            "priority",
+            "priority", "max_handoffs_per_turn",
             "tool_result_history_limit", "shared_summary_trigger_percent",
             "shared_summary_context_percent", "context_window_tokens",
             mode="before")
@@ -54,8 +56,12 @@ class Filter:
         chat_skill_ids = await adapter.chat_skill_ids(body)
         state = begin(__request__, body, metadata, user.id, registry, diagnostics,
               ids(self.valves.base_tool_ids), ids(self.valves.base_skill_ids),
+              max_handoffs_per_turn=self.valves.max_handoffs_per_turn,
               context_policy=self.valves.model_dump(include=set(ContextPolicy.model_fields)),
               chat_skill_ids=chat_skill_ids, routing_skill_id=source.get("skill_id") or "")
+        question = state["source"][state["user_boundary"]] if state["user_boundary"] >= 0 else {}
+        state["input_file_ids"] = list(dict.fromkeys(
+            attachment_ids(question.get("files")) + attachment_ids(metadata.get("files"))))
         state["routing_only_skill_ids"] = ([source["skill_id"]] if source.get("skill_id")
                                            else [sid.lower() for sid in AGENTS.values()])
         if any(c.get("function", {}).get("name") == "lite_delegate"
@@ -65,6 +71,7 @@ class Filter:
             await adapter.restore_approval(__request__, metadata, state, user)
             return body
         state["routing_trace"] = {
+            "version": 3,
             "router_id": body["model"], "request_id": state["request_id"], "source": source,
             "candidates": [{key: entry[key] for key in ("agent_id", "skill_id", "path", "skill_version_id")
                             if key in entry} for entry in registry.values()],

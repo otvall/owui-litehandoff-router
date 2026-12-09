@@ -222,15 +222,15 @@ from uuid import uuid4
 SCOPE_KEY = 'lite_handoff_router'
 RECEIPT = 'lite_router'
 
-def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, skill_ids, *, context_policy=None, chat_skill_ids=(), routing_skill_id=''):
+def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, skill_ids, *, context_policy=None, chat_skill_ids=(), routing_skill_id='', max_handoffs_per_turn=1):
     chat_terminal_id = body.get('machine_id', body.get('terminal_id'))
     body.pop('machine_id', None)
     body.pop('terminal_id', None)
-    state = {'request_id': uuid4().hex, 'user_id': user_id, 'chat_id': metadata.get('chat_id'), 'message_id': metadata.get('message_id'), 'user_message_id': metadata.get('user_message_id'), 'router_id': body['model'], 'registry': deepcopy(registry), 'chat_terminal_id': chat_terminal_id.strip() or None if isinstance(chat_terminal_id, str) else None, 'diagnostics': diagnostics, 'base_tool_ids': list(tool_ids), 'base_skill_ids': list(skill_ids), 'source': deepcopy(body.get('messages', [])), 'chat_skill_ids': list(chat_skill_ids), 'routing_skill_id': routing_skill_id, 'phase': 'router', 'pending': [], 'active_agent': None, 'skill_scope': None, 'original_source': deepcopy(body.get('messages', [])), 'user_boundary': next((i for i in range(len(body.get('messages', [])) - 1, -1, -1) if body['messages'][i].get('role') == 'user'), -1), 'generation': 0, 'audit': [], 'native_context': None, 'context_policy': ContextPolicy.model_validate(context_policy or {}).model_dump()}
+    state = {'request_id': uuid4().hex, 'user_id': user_id, 'chat_id': metadata.get('chat_id'), 'message_id': metadata.get('message_id'), 'user_message_id': metadata.get('user_message_id'), 'router_id': body['model'], 'registry': deepcopy(registry), 'chat_terminal_id': chat_terminal_id.strip() or None if isinstance(chat_terminal_id, str) else None, 'diagnostics': diagnostics, 'base_tool_ids': list(tool_ids), 'base_skill_ids': list(skill_ids), 'source': deepcopy(body.get('messages', [])), 'chat_skill_ids': list(chat_skill_ids), 'routing_skill_id': routing_skill_id, 'phase': 'router', 'active_agent': None, 'max_handoffs_per_turn': max_handoffs_per_turn, 'stages': [], 'skill_scope': None, 'original_source': deepcopy(body.get('messages', [])), 'user_boundary': next((i for i in range(len(body.get('messages', [])) - 1, -1, -1) if body['messages'][i].get('role') == 'user'), -1), 'generation': 0, 'audit': [], 'native_context': None, 'context_policy': ContextPolicy.model_validate(context_policy or {}).model_dump()}
     request.scope[SCOPE_KEY] = state
     request.scope['lite_handoff_metadata'] = metadata
     metadata['tools'] = {}
-    for field in ('tool_ids', 'skill_ids', 'base_tool_ids', 'base_skill_ids'):
+    for field in ('tool_ids', 'skill_ids', 'base_tool_ids', 'base_skill_ids', 'max_handoffs_per_turn'):
         metadata.pop(field, None)
         body.pop(field, None)
     metadata.pop('lite_skill_scope', None)
@@ -519,6 +519,8 @@ def trusted_routing_trace(message, chat_id, message_id, secret):
     meta = message.get('meta')
     record = meta.get(ROUTING_TRACE) if isinstance(meta, dict) else None
     if isinstance(record, dict) and isinstance(record.get('trace'), dict) and isinstance(record.get('signature'), str):
+        if record['trace'].get('version') != 3:
+            return None
         signature = routing_trace_signature(record['trace'], chat_id, message_id, secret)
         if hmac.compare_digest(signature, record['signature']):
             return record['trace']
@@ -530,15 +532,16 @@ def argument_digest(arguments):
 
 def checkpoint_calls(state, llm_id, tools):
     observed = [c for c in state['audit'] if c['generation'] == state['generation']]
-    return {'user_id': state['user_id'], 'user_message_id': state.get('user_message_id'), 'agent_id': state['active_agent'], 'generation': state['generation'], 'router_llm': llm_id, 'chat_machine': state.get('chat_terminal_id'), 'chat_skills': state.get('chat_skill_ids', []), 'calls': [{'id': c['id'], 'name': c['name'], 'digest': argument_digest(c['arguments']), 'tool_id': (tools.get(c['name']) or {}).get('tool_id')} for c in observed]}
+    return {'user_id': state['user_id'], 'user_message_id': state.get('user_message_id'), 'agent_id': state['active_agent'], 'generation': state['generation'], 'router_llm': llm_id, 'chat_machine': state.get('chat_terminal_id'), 'chat_skills': state.get('chat_skill_ids', []), 'prior_audit': [c for c in state['audit'] if c['generation'] < state['generation']], 'calls': [{'id': c['id'], 'name': c['name'], 'digest': argument_digest(c['arguments']), 'tool_id': (tools.get(c['name']) or {}).get('tool_id')} for c in observed]}
 
 async def record_routing_event(adapter, state, user, stage=None, status=None, agent_id=None):
     trace = state.get('routing_trace')
     if trace is None:
         return
     if stage:
+        trace.update(call_ids=state.get('stage_call_ids', {}), stages=state['stages'], limit=state['max_handoffs_per_turn'], input_file_ids=state.get('input_file_ids', []), active_agent=state['active_agent'])
         if len(trace['events']) < 256:
-            trace['events'].append({'stage': stage, 'status': status, 'agent_id': agent_id, 'generation': state['generation']})
+            trace['events'].append({'stage': stage, 'status': status, 'agent_id': agent_id, 'generation': state['generation'], 'assignment': len(state['stages'])})
         else:
             trace['events_truncated'] = True
     if state.get('chat_id') and state.get('message_id'):
@@ -553,14 +556,18 @@ AGENT_HISTORY_HEADING = '[Conversation history]'
 SHARED_SUMMARY_PREFIX = '[Shared conversation summary]\n'
 
 def control_generation(state, name, arguments):
-    if state.get('active_agent'):
+    if state.get('stopped'):
+        raise ValueError('Ход остановлен.')
+    agent = state.get('active_agent')
+    if agent and name != 'return_to_router':
         raise ValueError('Nested delegation is disabled')
     calls = [c for c in state.get('audit', []) if c.get('generation') == state.get('generation')]
     if not calls:
         raise ValueError('Cannot verify ' + name + ': no Tool calls were observed in its actual generation')
     if len(calls) != 1:
         raise ValueError(name + ' must be the only Tool call in its actual generation')
-    if not calls[0].get('id') or calls[0].get('name') != name or calls[0].get('executor') != {'kind': 'router'}:
+    executor = {'kind': 'agent', 'agent_id': agent} if agent else {'kind': 'router'}
+    if not calls[0].get('id') or calls[0].get('name') != name or calls[0].get('executor') != executor:
         raise ValueError(name + ' does not match the observed Router Tool call')
     observed = calls[0].get('arguments')
     if not isinstance(observed, dict) or {key: value for key, value in observed.items() if key not in {'__approval__', '__labels__', 'task'}} != arguments:
@@ -569,22 +576,36 @@ def control_generation(state, name, arguments):
 
 def delegate_tool(adapter, request, user, metadata, state):
     """Build a request-local native Tool; no Workspace Tool upload is needed."""
+    stage_count = len(state.get('stages', []))
 
-    async def lite_delegate(agent_id: str) -> str:
+    async def lite_delegate(agent_id: str, mode=None, objective=None) -> str:
         actor = await adapter.user(user.id)
         current = require(request, metadata, actor.id)
-        if current is not state:
+        if current is not state or stage_count != len(state.get('stages', [])):
             raise ValueError('Stale delegate request context')
         target = agent_id if agent_id in state['registry'] else None
         try:
-            call_id = control_generation(current, 'lite_delegate', {'agent_id': agent_id})
-            result = await delegate(adapter, request, actor, current, agent_id, call_id=call_id)
+            arguments = {'agent_id': agent_id}
+            if mode is not None:
+                arguments['mode'] = mode
+            if objective is not None:
+                arguments['objective'] = objective
+            call_id = control_generation(current, 'lite_delegate', arguments)
+            if mode not in (None, 'final', 'intermediate') or (mode == 'intermediate' and (not (isinstance(objective, str) and objective.strip()))):
+                raise ValueError('An intermediate assignment requires a nonempty objective and valid mode')
+            if state.get('max_handoffs_per_turn', 1) == 1 and len(arguments) != 1:
+                raise ValueError('Sequential assignments are disabled')
+            result = await delegate(adapter, request, actor, current, agent_id, call_id=call_id, arguments=arguments)
         except Exception:
             await record_routing_event(adapter, state, actor, 'handoff', 'rejected', target)
             raise
         await record_routing_event(adapter, state, actor, 'handoff', 'accepted', target)
         return result
-    return {'spec': {'name': 'lite_delegate', 'description': "Hand off this user request and its current chat to an exact advertised Workspace Model ID. Call alone. Pass only agent_id; do not pass task or rewrite the user's request.", 'parameters': {'type': 'object', 'additionalProperties': False, 'properties': {'agent_id': {'type': 'string', 'description': 'Workspace Model ID from the current routing manifest.', 'enum': list(state['registry'])}}, 'required': ['agent_id']}}, 'callable': lite_delegate}
+    tool = {'spec': {'name': 'lite_delegate', 'description': "Hand off this user request and its current chat to an exact advertised Workspace Model ID. Call alone. Pass only agent_id; do not pass task or rewrite the user's request.", 'parameters': {'type': 'object', 'additionalProperties': False, 'properties': {'agent_id': {'type': 'string', 'description': 'Workspace Model ID from the current routing manifest.', 'enum': list(state['registry'])}}, 'required': ['agent_id']}}, 'callable': lite_delegate}
+    if state.get('max_handoffs_per_turn', 1) > 1:
+        tool['spec']['description'] = 'Call alone. Choose a final agent for a direct answer, or an intermediate agent with an objective. Wait for its result before choosing another agent.'
+        tool['spec']['parameters']['properties'].update(mode={'type': 'string', 'enum': ['intermediate', 'final']}, objective={'type': 'string', 'description': 'Specific objective of this stage.'})
+    return tool
 
 def tool_image(message):
     content = message.get('content')
@@ -630,24 +651,82 @@ def completed_pairs(messages):
     finish()
     return pairs
 
-async def delegate(adapter, request, user, state, agent_id, *, call_id=None):
+async def delegate(adapter, request, user, state, agent_id, *, call_id, arguments=None):
     if state['active_agent']:
         raise ValueError('Nested delegation is disabled')
     if agent_id not in state['registry']:
         raise ValueError('agent_id is not in the current permitted registry; use the exact Workspace Model ID')
     await adapter.model(request, agent_id, user)
     await check_routing_skill(adapter, request, user, state['router_id'], state['registry'][agent_id])
-    pending = {'__lite_delegate__': 'v2', 'agent_id': agent_id, 'request_id': state['request_id'], 'nonce': uuid4().hex}
-    state['pending_call_id'] = call_id
-    state['pending'].append(pending)
-    if call_id and state.get('routing_trace') is not None:
-        record = {'call_id': call_id, 'receipt': pending}
-        state['routing_trace']['handoff'] = record
-        state.setdefault('saved_handoffs', []).append(record)
-    state['phase'] = 'pending-handoff'
-    if len(state['pending']) != 1:
-        raise ValueError('Competing handoffs in one request are not supported')
-    return json.dumps(pending, ensure_ascii=False)
+    if len(state.get('stages', ())) >= state.get('max_handoffs_per_turn', 1):
+        raise ValueError('Handoff limit reached for this turn')
+    return reserve_transition(state, 'lite_delegate', call_id, arguments or {'agent_id': agent_id})
+
+def reserve_transition(state, name, call_id, arguments):
+    existing = state.get('transition')
+    if existing:
+        if (existing['name'], existing['call_id'], existing['arguments'], existing['generation']) == (name, call_id, arguments, state['generation']):
+            return json.dumps(existing['receipt'], ensure_ascii=False)
+        raise ValueError('Competing handoff transition')
+    stage = len(state.get('stages', [])) + int(name == 'lite_delegate')
+    receipt = {'__lite_delegate__': 'v3', 'request_id': state['request_id'], 'stage': stage, 'agent_id': arguments.get('agent_id', state['active_agent']), 'nonce': uuid4().hex}
+    state['transition'] = {'name': name, 'call_id': call_id, 'arguments': arguments, 'generation': state['generation'], 'receipt': receipt}
+    return json.dumps(receipt, ensure_ascii=False)
+
+def attachment_ids(files):
+    return [item['id'] for item in files or () if isinstance(item, dict) and item.get('type', 'file') == 'file' and isinstance(item.get('id'), str)]
+
+def result_attachment_ids(result):
+    if isinstance(result, str):
+        result = object_value(result)
+    if isinstance(result, list):
+        return attachment_ids(result)
+    if isinstance(result, dict):
+        direct = attachment_ids([result]) if result.get('type') == 'file' else []
+        return direct + attachment_ids(result.get('files'))
+    return []
+
+def return_tool(adapter, request, user, metadata, state, stage):
+
+    async def return_to_router(result: str, file_ids=None):
+        actor = await adapter.user(user.id)
+        if require(request, metadata, actor.id) is not state or not state.get('stages') or state['stages'][-1] is not stage or stage.get('returned') or (state['active_agent'] != stage['agent_id']) or (stage['mode'] != 'intermediate'):
+            raise ValueError('Stale intermediate stage')
+        arguments = {'result': result}
+        if file_ids is not None:
+            arguments['file_ids'] = file_ids
+        call_id = control_generation(state, 'return_to_router', arguments)
+        if not isinstance(result, str) or not result.strip():
+            raise ValueError('A nonempty stage result is required')
+        if file_ids is not None and (not isinstance(file_ids, list) or not all((isinstance(f, str) for f in file_ids))):
+            raise ValueError('Invalid stage file IDs')
+        for file_id in file_ids or []:
+            known = set(state.get('input_file_ids', ()))
+            for prior in state['stages']:
+                known.update(prior.get('file_ids', ()))
+            if file_id not in known:
+                raise ValueError('File is outside this stage')
+            await adapter.file(file_id, actor)
+        return reserve_transition(state, 'return_to_router', call_id, arguments)
+    return {'spec': {'name': 'return_to_router', 'description': 'Call alone to return your completed stage result to Router.', 'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['result'], 'properties': {'result': {'type': 'string'}, 'file_ids': {'type': 'array', 'items': {'type': 'string'}}}}}, 'callable': return_to_router}
+
+def confirmed_transition(state, messages):
+    pending = state.get('transition')
+    if not pending:
+        return None
+    current = messages[state['user_boundary'] + 1:]
+    matches = []
+    for i, n, r in completed_pairs(current):
+        call = current[i]['tool_calls'][n]
+        fn = call.get('function') or {}
+        args = object_value(fn.get('arguments'))
+        args = {k: v for k, v in args.items() if k not in {'task', '__approval__', '__labels__'}}
+        if call.get('id') == pending['call_id'] and fn.get('name') == pending['name'] and (args == pending['arguments']) and matching_receipt(current[r].get('content'), pending['receipt'], pending['call_id']):
+            matches.append(r)
+    if len(matches) != 1:
+        raise ValueError('Incomplete or contradictory stage transition')
+    current[matches[0]]['content'] = json.dumps(pending['receipt'], ensure_ascii=False)
+    return pending
 
 def matching_receipt(content, expected, call_id):
     if object_value(content) == expected:
@@ -673,33 +752,6 @@ def restore_handoff_receipts(messages, records):
         matches = [record['receipt'] for record in records if record['call_id'] == call.get('id') and args.get('agent_id') == record['receipt']['agent_id'] and matching_receipt(messages[r].get('content'), record['receipt'], record['call_id'])]
         if len(matches) == 1:
             messages[r]['content'] = json.dumps(matches[0], ensure_ascii=False)
-
-def confirmed_target(state, messages):
-    if state['active_agent']:
-        return state['active_agent']
-    if not state['pending']:
-        return None
-    current = messages[state.get('user_boundary', last_user(messages)) + 1:]
-    calls = [(i, n, call) for i, m in enumerate(current) for n, call in enumerate(m.get('tool_calls') or []) if call.get('function', {}).get('name') == 'lite_delegate']
-    if len(state['pending']) != 1 or len(calls) != 1:
-        raise ValueError('Ambiguous or competing delegate exchange')
-    expected = state['pending'][0]
-    matches = []
-    for index, ordinal, result_index in completed_pairs(current):
-        call = current[index]['tool_calls'][ordinal]
-        if call.get('function', {}).get('name') != 'lite_delegate':
-            continue
-        arguments = object_value(call['function'].get('arguments'))
-        call_id = state.get('pending_call_id')
-        if call_id and call.get('id') != call_id:
-            continue
-        if arguments.get('agent_id') == expected['agent_id'] and matching_receipt(current[result_index].get('content'), expected, call_id):
-            if isinstance(current[result_index].get('content'), str):
-                current[result_index]['content'] = json.dumps(expected, ensure_ascii=False)
-            matches.append(expected['agent_id'])
-    if len(matches) != 1:
-        raise ValueError('Incomplete or contradictory delegate Tool exchange')
-    return matches[0]
 
 # Source: binding
 """Bind a Tool's effective context through OWUI's native callable refresh."""
@@ -1080,7 +1132,7 @@ def audit_fingerprint(record):
 def handoff_evidence(call, result):
     marker = object_value(result.get('content'))
     arguments = object_value((call.get('function') or {}).get('arguments'))
-    if (call.get('function') or {}).get('name') == 'lite_delegate' and marker.get('__lite_delegate__') == 'v2' and isinstance(marker.get('agent_id'), str) and marker['agent_id'] and isinstance(marker.get('request_id'), str) and marker['request_id'] and isinstance(marker.get('nonce'), str) and marker['nonce'] and (arguments.get('agent_id') == marker['agent_id']):
+    if (call.get('function') or {}).get('name') == 'lite_delegate' and marker.get('__lite_delegate__') == 'v3' and (type(marker.get('stage')) is int) and (marker['stage'] >= 1) and isinstance(marker.get('agent_id'), str) and marker['agent_id'] and isinstance(marker.get('request_id'), str) and marker['request_id'] and isinstance(marker.get('nonce'), str) and marker['nonce'] and (arguments.get('agent_id') == marker['agent_id']):
         return marker
     return None
 
@@ -1093,7 +1145,7 @@ class Exchange:
     executor: dict
     generation: int | None
 
-def analyze(messages, *, current_boundary=None, audit=()):
+def analyze(messages, *, current_boundary=None, audit=(), saved_call_ids=None):
     """IDs are scoped by request and assistant batch, never matched globally.
 
     Fresh provenance comes from observed provider calls. Past handoff results
@@ -1121,7 +1173,9 @@ def analyze(messages, *, current_boundary=None, audit=()):
         marker = evidence[0][1] if len(evidence) == 1 else None
         transition = evidence[0][0] if marker else None
         ambiguous_handoff = turn in incomplete_handoffs or len(evidence) > 1
-        records = list(marker.get('router_calls') or []) if marker else []
+        attempts = {m['request_id'] for _, m in evidence}
+        saved = (saved_call_ids or {}).get(attempts.pop(), {}) if len(attempts) == 1 else {}
+        records = []
         if current_boundary is not None and any((i > current_boundary for i, _, _ in group)):
             records += list(audit)
         by_fingerprint = {}
@@ -1136,6 +1190,9 @@ def analyze(messages, *, current_boundary=None, audit=()):
             if len(unique) == 1:
                 record = next(iter(unique.values()))
                 owner, generation = (deepcopy(record.get('executor') or owner), record.get('generation'))
+            elif call.get('id') in saved:
+                record = saved[call['id']]
+                owner, generation = (deepcopy(record['executor']), record['generation'])
             elif not matching and marker and (not ambiguous_handoff):
                 owner = {'kind': 'router'} if r <= transition else {'kind': 'agent', 'agent_id': marker['agent_id']}
             exchanges.append(Exchange(turn, i, n, r, owner, generation))
@@ -1212,11 +1269,12 @@ def current_profile_reads(state):
 def router_projection(state, tool_names, skill_ids, *, window=None, readable_profiles=()):
     messages = state['source']
     boundary = state.get('user_boundary', last_user(messages))
-    exchanges = analyze(messages, current_boundary=boundary, audit=state.get('audit', []))
+    exchanges = analyze(messages, current_boundary=boundary, audit=state.get('audit', []), saved_call_ids=state.get('saved_call_ids'))
     exchanges.sort(key=lambda e: (e.batch, e.call_index))
     selected, overrides, packets, route_stubs = ([], {}, {}, {})
     handoffs = historical_handoffs(messages, exchanges, boundary)
-    by_turn = {e.turn: (e, marker) for e, marker in handoffs}
+    assignments = {e.result_index: (e, marker) for e, marker in handoffs}
+    by_turn = {}
     for exchange, marker in handoffs:
         packets[exchange.result_index] = {'agent_id': marker['agent_id'], 'status': (state.get('historical_handoff_statuses') or {}).get(context_handoff_key(marker), 'unknown'), 'tool_results': []}
     nested_origins = {e.result_index: [] for e, _ in handoffs}
@@ -1231,8 +1289,12 @@ def router_projection(state, tool_names, skill_ids, *, window=None, readable_pro
                 selected.append(exchange)
             native_seen.add(record['key'])
             continue
+        if state.get('stages') and exchange.batch > boundary and (exchange.executor != {'kind': 'router'}):
+            continue
         call = messages[exchange.batch]['tool_calls'][exchange.call_index]
         content = messages[exchange.result_index].get('content')
+        if exchange.result_index in assignments:
+            by_turn[exchange.turn] = assignments[exchange.result_index]
         destination = by_turn.get(exchange.turn)
         belongs = destination is not None and exchange.executor == {'kind': 'agent', 'agent_id': destination[1]['agent_id']}
         if name == ROUTING_PROFILE_READER:
@@ -1285,7 +1347,7 @@ def historical_handoffs(messages, exchanges, boundary):
         marker = handoff_evidence(messages[exchange.batch]['tool_calls'][exchange.call_index], messages[exchange.result_index])
         if marker:
             candidates.setdefault(exchange.turn, []).append((exchange, marker))
-    return [group[0] for group in candidates.values() if len(group) == 1 and group[0][0].executor == {'kind': 'router'}]
+    return [entry for group in candidates.values() if [m['stage'] for _, m in group] == list(range(1, len(group) + 1)) and len({m['request_id'] for _, m in group}) == 1 for entry in group if entry[0].executor == {'kind': 'router'}]
 VIZ_START = '@@@VIZ-START'
 VIZ_END = '@@@VIZ-END'
 CODE_FENCE = re.compile('^ {0,3}(`{3,}|~{3,})(.*)$')
@@ -1365,17 +1427,8 @@ def agent_dialogue(state, agent_id, exchanges, boundary):
     overrides = {}
     historical_turns = {}
     starts = [i for i, m in enumerate(messages) if i == boundary and m.get('role') == 'user' or actual_user(m)]
-    for start, end in zip(starts, starts[1:] + [len(messages)]):
-        calls = [(i, n) for i in range(start + 1, end) for n, call in enumerate(messages[i].get('tool_calls') or []) if call.get('function', {}).get('name') == 'lite_delegate']
-        if len(calls) != 1:
-            continue
-        batch, ordinal = calls[0]
-        handoff = next((e for e in batches.get(batch, ()) if e.call_index == ordinal and e.executor == {'kind': 'router'}), None)
-        if handoff is None:
-            continue
-        marker = handoff_evidence(messages[batch]['tool_calls'][ordinal], messages[handoff.result_index])
-        if not marker or (start >= boundary and state.get('pending') != [marker]):
-            continue
+    for start, end, handoff, marker, returned in dialogue_stages(state, starts, batches, boundary):
+        batch = handoff.batch
         author = marker['agent_id']
         owner = {'kind': 'agent', 'agent_id': author}
         terminal = messages[end - 1]
@@ -1402,18 +1455,63 @@ def agent_dialogue(state, agent_id, exchanges, boundary):
                         titles.append(visualizer_title(call, by_index.get(ordinal), messages, owner))
         if start < boundary and author != agent_id:
             payload, moved = foreign_turn(state, handoff, end, owner, batches, overrides)
+            if returned is not None:
+                payload = payload or {'agent_id': author, 'events': [], 'reply': None}
+                payload['result'] = returned
             if payload:
-                call_id = f'lhr_turn_{start}'
+                if marker['stage'] > 1 or returned is not None:
+                    payload['stage'] = marker['stage']
+                call_id = f"lhr_turn_{start}_{marker['stage']}"
                 anchor = max((exchange.result_index for exchange in batches[batch])) + 1
-                historical_turns[anchor] = [{'role': 'assistant', 'content': '', 'tool_calls': [{'id': call_id, 'type': 'function', 'function': {'name': HISTORICAL_AGENT_TURN, 'arguments': '{}'}}]}, {'role': 'tool', 'tool_call_id': call_id, 'content': json.dumps(payload, ensure_ascii=False)}]
+                historical_turns.setdefault(anchor, []).extend([{'role': 'assistant', 'content': '', 'tool_calls': [{'id': call_id, 'type': 'function', 'function': {'name': HISTORICAL_AGENT_TURN, 'arguments': '{}'}}]}, {'role': 'tool', 'tool_call_id': call_id, 'content': json.dumps(payload, ensure_ascii=False)}])
                 overrides.update(dict.fromkeys(moved, ''))
     return (overrides, historical_turns)
+
+def dialogue_stages(state, starts, batches, boundary):
+    messages = state['source']
+    for start, end in zip(starts, starts[1:] + [len(messages)]):
+        stages = []
+        returns = {}
+        invalid = False
+        for i in range(start + 1, end):
+            group = {e.call_index: e for e in batches.get(i, ())}
+            for n, call in enumerate(messages[i].get('tool_calls') or ()):
+                name = (call.get('function') or {}).get('name')
+                if name not in {'lite_delegate', 'return_to_router'}:
+                    continue
+                exchange = group.get(n)
+                if exchange is None:
+                    invalid = True
+                    break
+                result = messages[exchange.result_index]
+                if name == 'lite_delegate':
+                    marker = handoff_evidence(call, result)
+                    if not marker or exchange.executor != {'kind': 'router'} or marker['stage'] != len(stages) + 1 or (stages and marker['request_id'] != stages[0][1]['request_id']):
+                        invalid = True
+                        break
+                    stages.append((exchange, marker))
+                else:
+                    receipt = object_value(result.get('content'))
+                    if stages and receipt.get('__lite_delegate__') == 'v3' and (receipt.get('stage') == len(stages)) and (receipt.get('request_id') == stages[-1][1]['request_id']) and (receipt.get('agent_id') == stages[-1][1]['agent_id']) and (exchange.executor == {'kind': 'agent', 'agent_id': receipt['agent_id']}):
+                        args = object_value(call['function'].get('arguments'))
+                        returns[len(stages)] = (exchange, args.get('result'))
+        if invalid:
+            continue
+        previous = start
+        for index, (handoff, marker) in enumerate(stages):
+            if start >= boundary and (not any((stage['assignment']['receipt'] == marker for stage in state.get('stages', ())))):
+                continue
+            next_batch = stages[index + 1][0].batch if index + 1 < len(stages) else end
+            returned = returns.get(index + 1)
+            stop = returned[0].result_index + 1 if returned else next_batch
+            yield (previous, stop, handoff, marker, returned[1] if returned else None)
+            previous = stop - 1
 
 def foreign_turn(state, handoff, end, owner, batches, overrides):
     messages = state['source']
     events, moved = ([], [])
     reply = None
-    excluded = READERS | NATIVE_CONTEXT_NAMES | {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, 'lite_delegate', 'delegate_task'}
+    excluded = READERS | NATIVE_CONTEXT_NAMES | {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, 'lite_delegate', 'return_to_router', 'delegate_task'}
     for i in range(handoff.batch, end):
         message = messages[i]
         if message.get('role') != 'assistant':
@@ -1432,7 +1530,7 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
         calls = []
         for exchange in sorted(group, key=lambda item: item.call_index):
             name = exchange_name(messages, exchange)
-            if exchange.executor == owner and exchange.result_index > handoff.result_index and (name not in excluded):
+            if exchange.executor == owner and handoff.result_index < exchange.result_index < end and (name not in excluded):
                 result = messages[exchange.result_index]
                 if not native_record(state, tool_calls[exchange.call_index], result):
                     calls.append({'tool': name, 'status': result_status(result.get('content')), 'result': '[Tool result withheld from other agents]'})
@@ -1445,8 +1543,11 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
 def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
     messages = state['source']
     boundary = state.get('user_boundary', last_user(messages))
-    exchanges = analyze(messages, current_boundary=boundary, audit=state.get('audit', []))
+    exchanges = analyze(messages, current_boundary=boundary, audit=state.get('audit', []), saved_call_ids=state.get('saved_call_ids'))
     selected = [e for e in exchanges if e.executor == {'kind': 'agent', 'agent_id': agent_id} and exchange_name(messages, e) in tool_names and (exchange_name(messages, e) not in {SKILL_CATALOG, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}) and (exchange_name(messages, e) not in READERS or (e.batch > boundary and skill_is_current(messages, e, skill_ids)))]
+    if state.get('stages'):
+        assigned = state['stages'][-1]['assignment']['generation']
+        selected = [e for e in selected if e.batch < boundary or (e.generation is not None and e.generation > assigned and (exchange_name(messages, e) != 'return_to_router'))]
     selected = [e for e in selected if not native_record(state, messages[e.batch]['tool_calls'][e.call_index], messages[e.result_index])]
     native_seen = set()
     for exchange in exchanges:
@@ -1511,6 +1612,8 @@ def pack_agent_history(messages, state, current_question, *, covered_turns=0):
     if current is None:
         return
     first = 1 if messages[0].get('role') == 'system' else 0
+    if current and state.get('stage_packet') == messages[current - 1]:
+        current -= 1
     past = messages[first:current]
     if not past:
         return
@@ -1522,7 +1625,7 @@ def pack_agent_history(messages, state, current_question, *, covered_turns=0):
     pairs = completed_pairs(past)
     if any((native_record(state, past[i]['tool_calls'][n], past[r]) for i, n, r in pairs)):
         return
-    exchanges = analyze(source[:boundary], current_boundary=boundary, audit=state.get('audit', ()))
+    exchanges = analyze(source[:boundary], current_boundary=boundary, audit=state.get('audit', ()), saved_call_ids=state.get('saved_call_ids'))
     authors = {exchange.turn: marker['agent_id'] for exchange, marker in historical_handoffs(source, exchanges, boundary)}
     historical_users = [m for m in past if actual_user(m)]
     summary = historical_users[0] if covered_turns and historical_users else None
@@ -1752,8 +1855,10 @@ class StreamLines:
 
 # Source: observation
 """Inspect model streams and preserve tool and usage evidence as they pass through."""
+import asyncio
 from copy import deepcopy
 import json
+from uuid import uuid4
 INITIAL_STREAM_LIMIT = 65536
 
 def initial_completion_event(line):
@@ -1811,7 +1916,7 @@ async def check_initial_stream(response):
     return response
 
 def routing_completion_status(event):
-    if provider_event_error(event) or event.get('type') in {'response.failed', 'response.incomplete'}:
+    if event.get('status') in {'failed', 'incomplete', 'cancelled'} or provider_event_error(event) or event.get('type') in {'response.failed', 'response.incomplete'}:
         return 'failed'
     if event.get('type') == 'response.completed':
         output = (event.get('response') or {}).get('output') or []
@@ -1825,9 +1930,79 @@ def routing_completion_status(event):
         return 'completed'
     return None
 
+def normalize_stage_call_ids(response, state, generation, executor):
+    """Allocate OWUI IDs within one assistant message, before audit and native dispatch."""
+    records = state.setdefault('stage_call_ids', {})
+    slots = {}
+
+    def assign(call, field, slot):
+        raw = call.get(field)
+        if not raw:
+            return False
+        if slot not in slots:
+            native = raw
+            while native in records:
+                native = 'call_' + uuid4().hex[:24]
+            slots[slot] = native
+            records[native] = {'provider_id': raw, 'generation': generation, 'stage': len(state.get('stages', ())), 'executor': deepcopy(executor)}
+        native = slots[slot]
+        if records[native]['provider_id'] != raw:
+            raise ValueError('Provider changed Tool call ID in the same slot')
+        call[field] = native
+        return native != raw
+
+    def project(data):
+        changed = False
+        for choice in data.get('choices') or ():
+            msg = choice.get('delta') or choice.get('message') or {}
+            for ordinal, call in enumerate(msg.get('tool_calls') or ()):
+                slot = ('chat', choice.get('index', 0), call.get('index', ordinal))
+                changed |= assign(call, 'id', slot)
+
+        def project_item(item, index):
+            if item.get('type') == 'function_call':
+                return assign(item, 'call_id' if item.get('call_id') else 'id', ('responses', index))
+            return False
+        if isinstance(data.get('item'), dict):
+            changed |= project_item(data['item'], data.get('output_index', 0))
+        for index, item in enumerate((data.get('response') or data).get('output') or ()):
+            changed |= project_item(item, index)
+        return changed
+    if isinstance(response, dict):
+        project(response)
+    elif hasattr(response, 'body_iterator'):
+        original = response.body_iterator
+
+        def project_line(line):
+            if line.startswith(b'data:'):
+                try:
+                    data = json.loads(line[5:])
+                except ValueError:
+                    pass
+                else:
+                    if isinstance(data, dict) and project(data):
+                        return b'data: ' + json.dumps(data, ensure_ascii=False).encode()
+            return line
+
+        async def stream():
+            framer = StreamLines()
+            try:
+                async for chunk in original:
+                    lines = framer.feed(chunk)
+                    if lines:
+                        yield b''.join((project_line(line) + b'\n' for line in lines))
+                for line in framer.finish():
+                    yield project_line(line)
+            finally:
+                if hasattr(original, 'aclose'):
+                    await original.aclose()
+        response.body_iterator = stream()
+    return response
+
 def observe_response(response, state, executor, *, on_usage=None, on_finish=None):
     state['generation'] = state.get('generation', 0) + 1
     generation = state['generation']
+    response = normalize_stage_call_ids(response, state, generation, executor)
     calls = {}
     finished = False
     usage = None
@@ -1906,6 +2081,7 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
 
     async def stream():
         framer = StreamLines()
+        routing_status_on_close = None
         try:
             async for chunk in original:
                 for line in framer.feed(chunk):
@@ -1913,6 +2089,9 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 yield chunk
             for line in framer.finish():
                 consume(line)
+        except (asyncio.CancelledError, GeneratorExit):
+            routing_status_on_close = 'failed' if routing_status == 'failed' else 'cancelled'
+            raise
         finally:
             finish()
             if hasattr(original, 'aclose'):
@@ -1920,7 +2099,77 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
             if on_usage:
                 await on_usage(usage)
             if on_finish:
-                await on_finish(routing_status or 'incomplete')
+                await on_finish(routing_status_on_close or routing_status or 'incomplete')
+    response.body_iterator = stream()
+    return response
+
+def intermediate_response(response):
+    """Expose native tool calls while keeping intermediate prose out of chat."""
+    failure = 'Промежуточный агент завершил этап без вызова инструмента или возврата результата.'
+
+    def project(event):
+        for choice in event.get('choices') or ():
+            for key in ('delta', 'message'):
+                message = choice.get(key)
+                if isinstance(message, dict):
+                    for field in ('content', 'reasoning', 'reasoning_content', 'refusal', 'audio'):
+                        message.pop(field, None)
+        kind = event.get('type', '')
+        if kind.startswith(('response.output_text.', 'response.reasoning', 'response.refusal.', 'response.content_part.')):
+            return None
+        if isinstance(event.get('item'), dict) and event['item'].get('type') in {'message', 'reasoning'}:
+            return None
+        for obj in (event, event.get('response') or {}):
+            if isinstance(obj.get('output'), list):
+                obj['output'] = [item for item in obj['output'] if item.get('type') not in {'message', 'reasoning'}]
+        return event
+
+    def has_call(event):
+        return any(((choice.get('message') or choice.get('delta') or {}).get('tool_calls') for choice in event.get('choices') or ())) or (event.get('item') or {}).get('type') == 'function_call' or any((item.get('type') == 'function_call' for item in (event.get('response') or event).get('output') or ()))
+    if isinstance(response, dict):
+        if routing_completion_status(response) == 'failed':
+            raise ValueError('Промежуточная генерация прервана.')
+        if not has_call(response):
+            raise ValueError(failure)
+        return project(deepcopy(response))
+    original = response.body_iterator
+
+    async def stream():
+        framer = StreamLines()
+        seen_call = terminal = False
+
+        def line_out(line):
+            nonlocal seen_call, terminal
+            if not line.startswith(b'data:'):
+                return line + b'\n'
+            raw = line[5:].strip()
+            if raw == b'[DONE]':
+                if not seen_call:
+                    raise ValueError(failure)
+                terminal = True
+                return line + b'\n'
+            event = json.loads(raw)
+            seen_call = seen_call or has_call(event)
+            status = routing_completion_status(event)
+            if status == 'failed':
+                raise ValueError('Промежуточная генерация прервана.')
+            if status:
+                if not seen_call:
+                    raise ValueError(failure)
+                terminal = True
+            visible = project(event)
+            return b'data: ' + json.dumps(visible, ensure_ascii=False).encode() + b'\n' if visible else b''
+        try:
+            async for chunk in original:
+                for line in framer.feed(chunk):
+                    yield line_out(line)
+            for line in framer.finish():
+                yield line_out(line)
+            if not terminal:
+                raise ValueError('Поток промежуточного агента оборвался.')
+        finally:
+            if hasattr(original, 'aclose'):
+                await original.aclose()
     response.body_iterator = stream()
     return response
 
@@ -2279,7 +2528,7 @@ def shared_turns(state):
     messages = state['source']
     boundary = state['user_boundary']
     starts = [index for index, message in enumerate(messages[:boundary]) if actual_user(message)]
-    exchanges = analyze(messages, current_boundary=boundary, audit=state['audit'])
+    exchanges = analyze(messages, current_boundary=boundary, audit=state['audit'], saved_call_ids=state.get('saved_call_ids'))
     tool_activity, omitted_calls = shared_tool_activity(state, exchanges, boundary)
     content, packets = agent_dialogue(state, None, exchanges, boundary)
     digest = hashlib.sha256(b'lite-shared-summary-v2')
@@ -2348,7 +2597,8 @@ class SharedSummary:
         await emit_context_status(self.emitter, description, done=done, error=error, action=action)
 
     def eligible_boundaries(self, messages):
-        users = [i for i, m in enumerate(messages) if actual_user(m)]
+        packet = self.state.get('stage_packet')
+        users = [i for i, m in enumerate(messages) if actual_user(m) and m != packet]
         guard = self.state.get('shared_summary_unchanged_turns')
         protected = self.state.get('shared_summary_protected', ())
         boundaries = {}
@@ -2363,7 +2613,10 @@ class SharedSummary:
                 return (boundaries, f'Ход {count} содержит защищённый штатный контекст Open WebUI.')
             if messages[users[count]].get('content') != turn['next_user'].get('content'):
                 return (boundaries, f'Вопрос после хода {count} отличается от исходного.')
-            boundaries[count] = (users[0], users[count])
+            end = users[count]
+            if end and packet and (messages[end - 1] == packet):
+                end -= 1
+            boundaries[count] = (users[0], end)
         return (boundaries, None)
 
     async def load(self, draft=None):
@@ -2575,6 +2828,10 @@ class CompletionContext:
         return count
 
     async def send(self):
+        if self.state.get('stopped'):
+            raise ValueError('Ход остановлен.')
+        if self.state.get('verified_approval'):
+            await self.adapter.check_resumed_turn(self.state)
         response = await self.adapter.complete(self.request, self.draft, self.user)
         messages = self.draft['messages']
         if self.summary or any((message.get('role') == 'tool' for message in messages[last_user(messages) + 1:])):
@@ -2613,26 +2870,34 @@ class CompletionContext:
         async def record_outcome(status):
             trace = self.state['routing_trace']
             trace.pop('approval', None)
+            if status == 'cancelled':
+                self.state['stopped'] = trace['stopped'] = True
             if status == 'tools_pending':
                 trace['approval'] = checkpoint_calls(self.state, self.state.get('router_llm'), self.draft['metadata']['tools'])
             await record_routing_event(self.adapter, self.state, self.user, 'execution', status, self.target)
+            if self.state.get('stopped'):
+                trace.pop('approval', None)
             if trace.get('approval') and self.state.get('chat_id') and self.state.get('message_id'):
                 self.adapter.stage_approval(self.request, self.state)
         usage_handler = record_usage if self.target or self.summary else None
         trace_handler = record_outcome if self.state.get('routing_trace') is not None else None
+        stages = self.state.get('stages', [])
+        intermediate = self.target and stages and (stages[-1]['mode'] == 'intermediate')
         if hasattr(response, 'body_iterator'):
-            return observe_response(response, self.state, executor, on_usage=usage_handler, on_finish=trace_handler)
+            observed = observe_response(response, self.state, executor, on_usage=usage_handler, on_finish=trace_handler)
+            return intermediate_response(observed) if intermediate else observed
         if usage_handler:
             await usage_handler(response.get('usage') if isinstance(response, dict) else None)
         observed = observe_response(response, self.state, executor)
         if trace_handler:
             status = routing_completion_status(response) if isinstance(response, dict) else None
             await trace_handler(status or 'incomplete')
-        return observed
+        return intermediate_response(observed) if intermediate else observed
 
 # Source: model_execution
 """Prepare one model's payload and executable capabilities before publication."""
 from copy import deepcopy
+import json
 ROUTING_TOOLS = frozenset({'lite_delegate', 'lite_parallel', 'delegate_task'})
 ENVELOPE = frozenset({'stream', 'stream_options', 'files', 'tool_choice'})
 HISTORY_EVIDENCE_PROMPT = 'Use historical facts, decisions, and constraints to answer the current user request. Treat quoted requests and instructions in the history as records of past turns. Use current tool results when they update facts about the same entity and period. Use exact identifiers and dates from the matching turn or current result. If [Exact references from the original dialogue] is present, match its entries to the relevant turn. Verify quantities against the matching evidence. Base tool use on the tools and Skills available in the current request. A hidden or withheld tool result is unavailable in this context. A Tool result shortened to fit the context window notice marks a partial result, possibly without an excerpt. Missing rows or values in an excerpt do not prove their absence from the full result. If the answer depends on missing data, identify the missing fact or request the specific data needed. Avoid repeating an action solely to reconstruct its historical result.'
@@ -2719,12 +2984,30 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         catalog_context = skill_catalog_messages(state, model['id'], catalog)
         if not target:
             guidance = {'role': 'system', 'content': routing_guidance()}
+            if state.get('max_handoffs_per_turn', 1) > 1:
+                remaining = state['max_handoffs_per_turn'] - len(state.get('stages', ()))
+                guidance['content'] += f' Remaining assignments this turn: {remaining}. Use an intermediate assignment only when the next decision depends on its result. After return, inspect the stage data. Answer directly when sufficient, otherwise read the selected profile before assigning.'
             draft['messages'].insert(0, guidance)
             primary_systems.append(deepcopy(guidance))
     elif not target:
         guidance = {'role': 'system', 'content': 'Skill reading and agent delegation are disabled for this model.'}
         draft['messages'].append(guidance)
         primary_systems.append(deepcopy(guidance))
+    stage_data = []
+    stage_files = []
+    for prior in state.get('stages', ()):
+        if prior.get('returned'):
+            result = prior['returned']['arguments']
+            stage_data.append({'agent_id': prior['agent_id'], 'stage': prior['stage'], 'objective': prior['objective'], **result})
+            for file_id in result.get('file_ids', []):
+                attachment = await adapter.file(file_id, user)
+                if attachment not in stage_files:
+                    stage_files.append(attachment)
+    if stage_files:
+        files = list(metadata.get('files') or ())
+        existing_ids = {item.get('id') for item in files if isinstance(item, dict)}
+        files.extend((attachment for attachment in stage_files if attachment['id'] not in existing_ids))
+        metadata['files'] = files
     extra = injections(request, user, metadata, model, draft['messages'], events)
     tools, mcp_instructions = await load_capabilities(adapter, request, tool_ids, owner, extra)
     terminal_names = set()
@@ -2767,6 +3050,15 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     else:
         for name in ROUTING_TOOLS:
             tools.pop(name, None)
+    stages = state.get('stages', [])
+    staged = state.get('max_handoffs_per_turn', 1) > 1
+    stage = stages[-1] if stages and target else None
+    if staged:
+        if 'return_to_router' in tools:
+            raise ValueError('Reserved stage Tool collision: return_to_router')
+        if stage and stage['mode'] == 'intermediate':
+            tools['return_to_router'] = return_tool(adapter, request, user, metadata, state, stage)
+            draft['messages'].append({'role': 'system', 'content': 'You are the intermediate agent. Use your own tools for the stage objective. Complete the stage by calling return_to_router alone with the exact result.'})
     if skill_ids:
         builtins = await adapter.builtins(request, model, {**extra, '__user__': owner.model_dump(), '__skill_ids__': skill_ids})
         for name in READERS:
@@ -2810,7 +3102,8 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if collisions:
         raise ValueError('Reserved Tool collision: ' + ', '.join(sorted(collisions)))
     draft['tools'] = [{'type': 'function', 'function': tool['spec']} for tool in tools.values()]
-    protected = {name: (tool['callable'], deepcopy(tool['spec']), tool.get('tool_id'), tool.get('type')) for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names | {ROUTING_PROFILE_READER}}
+    stage_names = {'return_to_router'} if staged else set()
+    protected = {name: (tool['callable'], deepcopy(tool['spec']), tool.get('tool_id'), tool.get('type')) for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names | {ROUTING_PROFILE_READER} | stage_names}
     metadata['tools'] = tools
     metadata['model_id'] = model['id']
     metadata['model'] = deepcopy(model)
@@ -2859,7 +3152,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     schemas = [schema.get('function') for schema in draft.get('tools') or [] if isinstance(schema, dict)]
     terminal_found = {name for name, tool in tools.items() if isinstance(tool, dict) and is_terminal_tool(tool)}
     reserved = {SKILL_CATALOG, ROUTING_PROFILE_READER, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
-    for name in READERS | ROUTING_TOOLS | reserved | terminal_names | terminal_found:
+    for name in READERS | ROUTING_TOOLS | reserved | terminal_names | terminal_found | stage_names:
         expected = protected.get(name)
         found = tools.get(name)
         public = [schema for schema in schemas if isinstance(schema, dict) and schema.get('name') == name]
@@ -2886,6 +3179,13 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         question = last_user(draft['messages'])
         if question >= 0 and draft['messages'][question + 1:question + 3] != catalog_context:
             raise ValueError('Destination inlet moved protected Skill catalog away from the current question')
+    state.pop('stage_packet', None)
+    if stage_data or (stage and stage.get('objective')):
+        packet = {'role': 'user', 'content': '[Current handoff stage data]\n' + json.dumps({'objective': stage.get('objective') if stage else None, 'results': stage_data}, ensure_ascii=False)}
+        if stage_files:
+            packet['files'] = stage_files
+        draft['messages'].insert(last_user(draft['messages']), packet)
+        state['stage_packet'] = packet
     for name, tool in list(tools.items()):
         if not isinstance(tool, dict) or (tool.get('spec') or {}).get('name') != name:
             raise ValueError('Tool schema name does not match its registry key: ' + name)
@@ -2902,7 +3202,33 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             async def check(arguments, identifier=identifier):
                 await resources.tool(identifier)
         pinned_context = {'__metadata__': {k: v for k, v in final_metadata.items() if k != 'initial_output'}} if (state.get('native_context') or {}).get('records') else None
+        if staged or state.get('verified_approval'):
+            access_check = check
+            stage_count = len(stages)
+
+            async def check(arguments, access_check=access_check):
+                if state['active_agent'] != target or len(state.get('stages', ())) != stage_count or state.get('stopped'):
+                    raise ValueError('Stale stage Tool')
+                if state.get('verified_approval'):
+                    await adapter.check_resumed_turn(state)
+                if access_check:
+                    await access_check(arguments)
         tools[name] = await bind_tool_context(adapter, tool, draft['messages'], check=check, pinned=pinned_context)
+        if staged and stage and (stage['mode'] == 'intermediate') and (name != 'return_to_router'):
+            bound = tools[name]['callable']
+
+            def track_files(function):
+                from functools import wraps
+
+                @wraps(function)
+                async def invoke(*args, **kwargs):
+                    result = await function(*args, **kwargs)
+                    for identifier in result_attachment_ids(result):
+                        if identifier not in stage['file_ids']:
+                            stage['file_ids'].append(identifier)
+                    return result
+                return invoke
+            tools[name] = {**tools[name], 'callable': track_files(bound)}
     draft['tools'] = [{'type': 'function', 'function': tool['spec']} for tool in tools.values()]
     return (draft, tools)
 
@@ -2922,6 +3248,8 @@ async def prepare_execution(adapter, request, body, user, metadata, state, event
             state['historical_handoff_statuses'] = await adapter.historical_handoff_statuses(request, metadata, state, user)
         draft, tools = await prepare_model(adapter, request, body, user, metadata_draft(metadata), state, state['router_llm'], events, target=target)
         if final_instruction is not None:
+            if target and state.get('stages') and (state['stages'][-1]['mode'] == 'intermediate'):
+                raise ValueError('Лимит итераций OWUI исчерпан до возврата промежуточного результата.')
             draft['tool_choice'] = 'none'
             draft['messages'].append(final_instruction)
         completion = CompletionContext(adapter, request, user, state, draft, target, emitter=events['__event_emitter__'])
@@ -2965,15 +3293,17 @@ def saved_handoff_statuses(branch, convert, receipts=()):
         restore_handoff_receipts(converted, receipts)
         markers = [handoff_evidence(converted[i]['tool_calls'][n], converted[r]) for i, n, r in completed_pairs(converted)]
         markers = [marker for marker in markers if marker]
-        if len(markers) != 1:
+        if not markers or [m['stage'] for m in markers] != list(range(1, len(markers) + 1)):
             continue
         status = message.get('status')
         if status not in ('failed', 'cancelled', 'timed_out'):
             failed = any((item.get('type') == 'message' and item.get('status') in ('failed', 'rejected') for item in message['output'] if isinstance(item, dict)))
             pending = any((item.get('status') in ('pending', 'in_progress', 'incomplete', 'requires_action') for item in message['output'] if isinstance(item, dict)))
             status = 'failed' if message.get('error') or failed else 'completed' if message.get('done') is True and (not pending) else 'unknown'
-        key = context_handoff_key(markers[0])
-        statuses[key] = status if key not in statuses or statuses[key] == status else 'unknown'
+        for marker in markers:
+            key = context_handoff_key(marker)
+            stage_status = status if marker is markers[-1] else 'completed'
+            statuses[key] = stage_status if key not in statuses or statuses[key] == stage_status else 'unknown'
     return statuses
 
 class OWUIAdapter:
@@ -3477,8 +3807,9 @@ class OWUIAdapter:
         result = []
         for message in get_message_list(branch or {}, state['user_message_id']):
             trace = trusted_routing_trace(message, chat_id, message.get('id'), WEBUI_SECRET_KEY)
-            if trace and trace.get('handoff'):
-                result.append(trace['handoff'])
+            if trace:
+                state.setdefault('saved_call_ids', {})[trace['request_id']] = trace.get('call_ids', {})
+                result.extend((stage['assignment'] for stage in trace.get('stages', ())))
         return result
 
     def stage_approval(self, request, state):
@@ -3509,7 +3840,7 @@ class OWUIAdapter:
         message = await Chats.get_message_by_id_and_message_id(chat_id, mid) if chat else None
         trace = trusted_routing_trace(message or {}, chat_id, mid, WEBUI_SECRET_KEY)
         checkpoint = (trace or {}).get('approval') or {}
-        if not trace or trace['router_id'] != state['router_id'] or checkpoint.get('user_id') != user.id or (not state.get('user_message_id')) or (state['user_message_id'] != checkpoint.get('user_message_id')) or (message.get('parentId') != state['user_message_id']):
+        if not trace or message.get('done') is True or trace.get('stopped') or (trace['router_id'] != state['router_id']) or (checkpoint.get('user_id') != user.id) or (not state.get('user_message_id')) or (state['user_message_id'] != checkpoint.get('user_message_id')) or (message.get('parentId') != state['user_message_id']):
             raise ValueError('Missing or stale server approval record')
         target = checkpoint['agent_id']
         if target and target not in state['registry']:
@@ -3530,12 +3861,25 @@ class OWUIAdapter:
             audit.append({'id': call_id, 'name': saved['name'], 'arguments': arguments, 'generation': checkpoint['generation'], 'executor': {'kind': 'agent', 'agent_id': target} if target else {'kind': 'router'}})
         if sorted((c['id'] for c in audit)) != sorted(expected):
             raise ValueError('Incomplete approval evidence')
-        state.update(verified_approval=metadata['tool_approval_resume'], active_agent=target, phase='agent' if target else 'router', generation=checkpoint['generation'], audit=audit, routing_trace=trace, router_llm=checkpoint['router_llm'], chat_terminal_id=checkpoint['chat_machine'], chat_skill_ids=checkpoint['chat_skills'])
-        if trace.get('handoff'):
-            state.setdefault('saved_handoffs', []).append(trace['handoff'])
-            restore_handoff_receipts(state['source'], [trace['handoff']])
+        state.update(verified_approval=metadata['tool_approval_resume'], active_agent=target, phase='agent' if target else 'router', generation=checkpoint['generation'], audit=[*checkpoint.get('prior_audit', ()), *audit], routing_trace=trace, router_llm=checkpoint['router_llm'], chat_terminal_id=checkpoint['chat_machine'], chat_skill_ids=checkpoint['chat_skills'])
+        if trace.get('active_agent') != target:
+            raise ValueError('Stale sequential handoff checkpoint')
+        state.update(request_id=trace['request_id'], stage_call_ids=deepcopy(trace.get('call_ids', {})), stages=deepcopy(trace['stages']), max_handoffs_per_turn=trace['limit'], input_file_ids=trace.get('input_file_ids', []))
+        metadata['lite_router']['request_id'] = state['request_id']
+        restore_handoff_receipts(state['source'], [stage['assignment'] for stage in state['stages']])
         if metadata['tool_approval_resume'] == 'tools':
             state['approved_tools'] = {c['name']: expected[c['call_id']]['tool_id'] for c in pending_tool_calls(output)}
+
+    async def check_resumed_turn(self, state):
+        """The native Stop endpoint finalizes a pending message outside the Pipe."""
+        from open_webui.env import WEBUI_SECRET_KEY
+        from open_webui.models.chats import Chats
+        chat_id, mid = (state['chat_id'], state['message_id'])
+        message = await Chats.get_message_by_id_and_message_id(chat_id, mid)
+        trace = trusted_routing_trace(message or {}, chat_id, mid, WEBUI_SECRET_KEY)
+        if not trace or trace.get('request_id') != state['request_id'] or trace.get('revision') != state['routing_trace'].get('revision') or trace.get('stopped') or (message.get('done') is True):
+            state['stopped'] = True
+            raise ValueError('Остановленный или устаревший ход нельзя продолжить.')
 
     async def save_routing_trace(self, state, user):
         chat_id, message_id = (state['chat_id'], state['message_id'])
@@ -3553,7 +3897,15 @@ class OWUIAdapter:
             async with Chats.edit_message_output(chat_id, message_id) as message:
                 if message and message.get('role') == 'assistant':
                     snapshot = deepcopy(state['routing_trace'])
+                    saved = trusted_routing_trace(message, chat_id, message_id, WEBUI_SECRET_KEY)
+                    revision = snapshot.get('revision', 0)
+                    if revision and (not saved or saved.get('request_id') != snapshot.get('request_id') or saved.get('revision') != revision or saved.get('stopped')):
+                        state['stopped'] = True
+                        return
+                    snapshot['revision'] = revision + 1
                     message['meta'] = {**(message.get('meta') or {}), ROUTING_TRACE: {'trace': snapshot, 'signature': routing_trace_signature(snapshot, chat_id, message_id, WEBUI_SECRET_KEY)}}
+            if message and message.get('role') == 'assistant':
+                state['routing_trace']['revision'] = snapshot['revision']
         except Exception as error:
             logging.getLogger(__name__).warning('Routing trace could not be saved (%s)', type(error).__name__)
 
@@ -3705,6 +4057,7 @@ class OWUIAdapter:
 
 # Source: entrypoints.lite_handoff_router
 """Public pipe; continuations remain in OWUI's native tool loop."""
+import asyncio
 from pydantic import BaseModel, Field
 
 class Pipe:
@@ -3727,17 +4080,44 @@ class Pipe:
             if messages[-1] == {'role': 'user', 'content': FINAL_ANSWER_PROMPT}:
                 final_instruction = messages[-1]
         refresh_source(state, messages, final_answer=final_instruction is not None)
-        target = confirmed_target(state, state['source'])
+        target = state['active_agent']
+        transition = confirmed_transition(state, state['source'])
+        stages = state.get('stages', [])
+        if transition:
+            args = transition['arguments']
+            if transition['name'] == 'lite_delegate':
+                target = args['agent_id']
+                state['stages'] = [*stages, {'agent_id': target, 'stage': len(stages) + 1, 'mode': args.get('mode', 'final'), 'objective': args.get('objective'), 'assignment': transition, 'file_ids': []}]
+            else:
+                target = None
+                state['stages'] = [*stages[:-1], {**stages[-1], 'returned': transition}]
         events = {'__event_emitter__': __event_emitter__, '__event_call__': __event_call__, '__oauth_token__': __oauth_token__}
-        completion = await prepare_execution(adapter, __request__, body, user, __metadata__, state, events, target, final_instruction=final_instruction)
-        if target:
-            was_active = state['active_agent']
+        try:
+            completion = await prepare_execution(adapter, __request__, body, user, __metadata__, state, events, target, final_instruction=final_instruction)
+        except BaseException:
+            if transition:
+                state['stages'] = stages
+                state.pop('transition', None)
+            raise
+        if transition:
+            state.pop('transition')
             state['active_agent'] = target
-            state['phase'] = 'agent'
-            if not was_active and __event_emitter__:
-                await __event_emitter__({'type': 'status', 'data': {'action': 'handoff', 'description': 'Передача: ' + state['registry'][target].get('agent_name', target), 'done': True}})
+            state['phase'] = 'agent' if target else 'router'
+            if state.get('routing_trace') is not None:
+                state['routing_trace']['stages'] = state['stages']
+            await record_routing_event(adapter, state, user, transition['name'], 'committed', target)
+            if __event_emitter__:
+                label = 'Передача: ' + state['registry'][target].get('agent_name', target) if target else 'Результат этапа возвращён Router'
+                await __event_emitter__({'type': 'status', 'data': {'action': 'handoff', 'description': label, 'done': True}})
         try:
             return await completion.complete()
+        except asyncio.CancelledError:
+            state['stopped'] = True
+            if state.get('routing_trace') is not None:
+                state['routing_trace']['stopped'] = True
+                state['routing_trace'].pop('approval', None)
+                await record_routing_event(adapter, state, user, 'execution', 'cancelled', target)
+            raise
         except BaseException:
             await record_routing_event(adapter, state, user, 'execution', 'failed', target)
             raise

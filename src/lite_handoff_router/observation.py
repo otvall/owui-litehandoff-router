@@ -1,7 +1,9 @@
 """Inspect model streams and preserve tool and usage evidence as they pass through."""
 
+import asyncio
 from copy import deepcopy
 import json
+from uuid import uuid4
 
 from .provider_errors import ProviderContextOverflow, provider_error, provider_event_error
 from .stream_lines import StreamLines
@@ -71,7 +73,7 @@ async def check_initial_stream(response):
 
 
 def routing_completion_status(event):
-    if provider_event_error(event) or event.get("type") in {"response.failed", "response.incomplete"}:
+    if event.get("status") in {"failed", "incomplete", "cancelled"} or provider_event_error(event) or event.get("type") in {"response.failed", "response.incomplete"}:
         return "failed"
     if event.get("type") == "response.completed":
         output = (event.get("response") or {}).get("output") or []
@@ -86,9 +88,82 @@ def routing_completion_status(event):
     return None
 
 
+def normalize_stage_call_ids(response, state, generation, executor):
+    """Allocate OWUI IDs within one assistant message, before audit and native dispatch."""
+    records = state.setdefault("stage_call_ids", {})
+    slots = {}
+
+    def assign(call, field, slot):
+        raw = call.get(field)
+        if not raw:
+            return False
+        if slot not in slots:
+            native = raw
+            while native in records:
+                native = "call_" + uuid4().hex[:24]
+            slots[slot] = native
+            records[native] = {"provider_id": raw, "generation": generation,
+                               "stage": len(state.get("stages", ())), "executor": deepcopy(executor)}
+        native = slots[slot]
+        if records[native]["provider_id"] != raw:
+            raise ValueError("Provider changed Tool call ID in the same slot")
+        call[field] = native
+        return native != raw
+
+    def project(data):
+        changed = False
+        for choice in data.get("choices") or ():
+            msg = choice.get("delta") or choice.get("message") or {}
+            for ordinal, call in enumerate(msg.get("tool_calls") or ()):
+                slot = ("chat", choice.get("index", 0), call.get("index", ordinal))
+                changed |= assign(call, "id", slot)
+        def project_item(item, index):
+            if item.get("type") == "function_call":
+                return assign(item, "call_id" if item.get("call_id") else "id", ("responses", index))
+            return False
+        if isinstance(data.get("item"), dict):
+            changed |= project_item(data["item"], data.get("output_index", 0))
+        for index, item in enumerate((data.get("response") or data).get("output") or ()):
+            changed |= project_item(item, index)
+        return changed
+
+    if isinstance(response, dict):
+        project(response)
+    elif hasattr(response, "body_iterator"):
+        original = response.body_iterator
+
+        def project_line(line):
+            if line.startswith(b"data:"):
+                try:
+                    data = json.loads(line[5:])
+                except ValueError:
+                    pass
+                else:
+                    if isinstance(data, dict) and project(data):
+                        return b"data: " + json.dumps(data, ensure_ascii=False).encode()
+            return line
+
+        async def stream():
+            framer = StreamLines()
+            try:
+                async for chunk in original:
+                    lines = framer.feed(chunk)
+                    if lines:
+                        yield b"".join(project_line(line) + b"\n" for line in lines)
+                for line in framer.finish():
+                    yield project_line(line)
+            finally:
+                if hasattr(original, "aclose"):
+                    await original.aclose()
+
+        response.body_iterator = stream()
+    return response
+
+
 def observe_response(response, state, executor, *, on_usage=None, on_finish=None):
     state["generation"] = state.get("generation", 0) + 1
     generation = state["generation"]
+    response = normalize_stage_call_ids(response, state, generation, executor)
     calls = {}
     finished = False
     usage = None
@@ -171,6 +246,7 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
 
     async def stream():
         framer = StreamLines()
+        routing_status_on_close = None
         try:
             async for chunk in original:
                 for line in framer.feed(chunk):
@@ -178,6 +254,9 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 yield chunk
             for line in framer.finish():
                 consume(line)
+        except (asyncio.CancelledError, GeneratorExit):
+            routing_status_on_close = "failed" if routing_status == "failed" else "cancelled"
+            raise
         finally:
             finish()
             if hasattr(original, "aclose"):
@@ -185,6 +264,86 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
             if on_usage:
                 await on_usage(usage)
             if on_finish:
-                await on_finish(routing_status or "incomplete")
+                await on_finish(routing_status_on_close or routing_status or "incomplete")
+    response.body_iterator = stream()
+    return response
+
+
+def intermediate_response(response):
+    """Expose native tool calls while keeping intermediate prose out of chat."""
+    failure = "Промежуточный агент завершил этап без вызова инструмента или возврата результата."
+
+    def project(event):
+        for choice in event.get("choices") or ():
+            for key in ("delta", "message"):
+                message = choice.get(key)
+                if isinstance(message, dict):
+                    for field in ("content", "reasoning", "reasoning_content", "refusal", "audio"):
+                        message.pop(field, None)
+        kind = event.get("type", "")
+        if kind.startswith(("response.output_text.", "response.reasoning", "response.refusal.",
+                            "response.content_part.")):
+            return None
+        if isinstance(event.get("item"), dict) and event["item"].get("type") in {"message", "reasoning"}:
+            return None
+        for obj in (event, event.get("response") or {}):
+            if isinstance(obj.get("output"), list):
+                obj["output"] = [item for item in obj["output"] if item.get("type") not in {"message", "reasoning"}]
+        return event
+
+    def has_call(event):
+        return (any((choice.get("message") or choice.get("delta") or {}).get("tool_calls")
+                    for choice in event.get("choices") or ())
+                or (event.get("item") or {}).get("type") == "function_call"
+                or any(item.get("type") == "function_call"
+                       for item in (event.get("response") or event).get("output") or ()))
+
+    if isinstance(response, dict):
+        if routing_completion_status(response) == "failed":
+            raise ValueError("Промежуточная генерация прервана.")
+        if not has_call(response):
+            raise ValueError(failure)
+        return project(deepcopy(response))
+
+    original = response.body_iterator
+
+    async def stream():
+        framer = StreamLines()
+        seen_call = terminal = False
+
+        def line_out(line):
+            nonlocal seen_call, terminal
+            if not line.startswith(b"data:"):
+                return line + b"\n"
+            raw = line[5:].strip()
+            if raw == b"[DONE]":
+                if not seen_call:
+                    raise ValueError(failure)
+                terminal = True
+                return line + b"\n"
+            event = json.loads(raw)
+            seen_call = seen_call or has_call(event)
+            status = routing_completion_status(event)
+            if status == "failed":
+                raise ValueError("Промежуточная генерация прервана.")
+            if status:
+                if not seen_call:
+                    raise ValueError(failure)
+                terminal = True
+            visible = project(event)
+            return b"data: " + json.dumps(visible, ensure_ascii=False).encode() + b"\n" if visible else b""
+
+        try:
+            async for chunk in original:
+                for line in framer.feed(chunk):
+                    yield line_out(line)
+            for line in framer.finish():
+                yield line_out(line)
+            if not terminal:
+                raise ValueError("Поток промежуточного агента оборвался.")
+        finally:
+            if hasattr(original, "aclose"):
+                await original.aclose()
+
     response.body_iterator = stream()
     return response

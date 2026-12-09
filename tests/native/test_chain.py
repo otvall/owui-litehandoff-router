@@ -242,7 +242,7 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delegate_call["status"], "completed")
         delegate_result = next(item for item in output if item.get("type") == "function_call_output" and item.get("call_id") == delegate_call["call_id"])
         marker = json.loads("".join(part.get("text", "") for part in delegate_result["output"]))
-        self.assertEqual(marker, request.scope["lite_handoff_router"]["pending"][0])
+        self.assertEqual(marker, request.scope["lite_handoff_router"]["stages"][0]["assignment"]["receipt"])
         self.assertEqual(marker["agent_id"], agent_id)
         self.assertEqual(marker["request_id"], request.scope["lite_handoff_router"]["request_id"])
         self.assertEqual(metadata["chat_id"], "local:" + suffix)

@@ -16,6 +16,8 @@ def trusted_routing_trace(message, chat_id, message_id, secret):
     meta = message.get("meta")
     record = meta.get(ROUTING_TRACE) if isinstance(meta, dict) else None
     if isinstance(record, dict) and isinstance(record.get("trace"), dict) and isinstance(record.get("signature"), str):
+        if record["trace"].get("version") != 3:
+            return None
         signature = routing_trace_signature(record["trace"], chat_id, message_id, secret)
         if hmac.compare_digest(signature, record["signature"]):
             return record["trace"]
@@ -33,6 +35,7 @@ def checkpoint_calls(state, llm_id, tools):
             "agent_id": state["active_agent"], "generation": state["generation"],
             "router_llm": llm_id, "chat_machine": state.get("chat_terminal_id"),
             "chat_skills": state.get("chat_skill_ids", []),
+            "prior_audit": [c for c in state["audit"] if c["generation"] < state["generation"]],
             "calls": [{"id": c["id"], "name": c["name"], "digest": argument_digest(c["arguments"]),
                        "tool_id": (tools.get(c["name"]) or {}).get("tool_id")} for c in observed]}
 
@@ -42,9 +45,12 @@ async def record_routing_event(adapter, state, user, stage=None, status=None, ag
     if trace is None:
         return
     if stage:
+        trace.update(call_ids=state.get("stage_call_ids", {}), stages=state["stages"],
+                     limit=state["max_handoffs_per_turn"], input_file_ids=state.get("input_file_ids", []),
+                     active_agent=state["active_agent"])
         if len(trace["events"]) < 256:
             trace["events"].append({"stage": stage, "status": status, "agent_id": agent_id,
-                                    "generation": state["generation"]})
+                                    "generation": state["generation"], "assignment": len(state["stages"])})
         else:
             trace["events_truncated"] = True
     if state.get("chat_id") and state.get("message_id"):

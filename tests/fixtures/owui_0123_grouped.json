@@ -1,5 +1,5 @@
 {
-  "source": "open-webui==0.12.3 utils.misc.convert_output_to_messages(raw=True, flatten_tool_images=True)",
+  "source": "Open WebUI 0.13.5 grouped Tool exchanges with the current handoff format",
   "output": [
     {
       "type": "function_call",
@@ -39,7 +39,7 @@
       "output": [
         {
           "type": "input_text",
-          "text": "{\"__lite_delegate__\": \"v2\", \"agent_id\": \"agent-a\", \"request_id\": \"past-request\", \"nonce\": \"past-server-receipt\", \"router_calls\": [{\"id\": \"read\", \"name\": \"view_skill\", \"arguments\": {\"id\": \"route-a\"}, \"generation\": 1, \"executor\": {\"kind\": \"router\"}}, {\"id\": \"delegate\", \"name\": \"lite_delegate\", \"arguments\": {\"agent_id\": \"agent-a\"}, \"generation\": 2, \"executor\": {\"kind\": \"router\"}}, {\"id\": \"base\", \"name\": \"lookup\", \"arguments\": {\"q\": \"base\"}, \"generation\": 2, \"executor\": {\"kind\": \"router\"}}]}"
+          "text": "{\"__lite_delegate__\": \"v3\", \"agent_id\": \"agent-a\", \"request_id\": \"past-request\", \"nonce\": \"past-server-receipt\", \"stage\": 1}"
         }
       ],
       "status": "completed"
@@ -128,7 +128,7 @@
     {
       "role": "tool",
       "tool_call_id": "delegate",
-      "content": "{\"__lite_delegate__\": \"v2\", \"agent_id\": \"agent-a\", \"request_id\": \"past-request\", \"nonce\": \"past-server-receipt\", \"router_calls\": [{\"id\": \"read\", \"name\": \"view_skill\", \"arguments\": {\"id\": \"route-a\"}, \"generation\": 1, \"executor\": {\"kind\": \"router\"}}, {\"id\": \"delegate\", \"name\": \"lite_delegate\", \"arguments\": {\"agent_id\": \"agent-a\"}, \"generation\": 2, \"executor\": {\"kind\": \"router\"}}, {\"id\": \"base\", \"name\": \"lookup\", \"arguments\": {\"q\": \"base\"}, \"generation\": 2, \"executor\": {\"kind\": \"router\"}}]}"
+      "content": "{\"__lite_delegate__\": \"v3\", \"agent_id\": \"agent-a\", \"request_id\": \"past-request\", \"nonce\": \"past-server-receipt\", \"stage\": 1}"
     },
     {
       "role": "tool",
@@ -158,5 +158,27 @@
       "role": "assistant",
       "content": "Visible A answer"
     }
-  ]
+  ],
+  "saved_call_ids": {
+    "past-request": {
+      "read": {
+        "executor": {
+          "kind": "router"
+        },
+        "generation": 1
+      },
+      "delegate": {
+        "executor": {
+          "kind": "router"
+        },
+        "generation": 2
+      },
+      "base": {
+        "executor": {
+          "kind": "router"
+        },
+        "generation": 2
+      }
+    }
+  }
 }

@@ -27,6 +27,15 @@ class Directory:
 
 
 class PreparationTest(unittest.IsolatedAsyncioTestCase):
+    def test_handoff_limit_settings(self):
+        valves = router_preparation.Filter.Valves
+        self.assertEqual(valves().max_handoffs_per_turn, 1)
+        for value in (1, 5, "5"):
+            self.assertEqual(valves(max_handoffs_per_turn=value).max_handoffs_per_turn, int(value))
+        for value in (0, -1, 1.5, True, False):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                valves(max_handoffs_per_turn=value)
+
     async def test_chat_skill_selection_is_snapshotted_before_body_cleanup(self):
         request = SimpleNamespace(scope={}, state=SimpleNamespace(), app=SimpleNamespace(state=SimpleNamespace(MODELS={})))
         with patch.object(router_preparation, "OWUIAdapter", return_value=Directory()), \
@@ -50,8 +59,13 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
         instance = router_preparation.Filter()
         with patch.object(router_preparation, "OWUIAdapter", return_value=Directory()), \
              patch.object(router_preparation, "AGENTS", {"agent-a": "route-a"}):
-            body = {"model": "router", "messages": [], "base_tool_ids": ["client"]}
+            instance.valves.max_handoffs_per_turn = 5
+            body = {"model": "router", "messages": [], "base_tool_ids": ["client"],
+                    "max_handoffs_per_turn": 99, "metadata": {"max_handoffs_per_turn": 98}}
             await instance.inlet(body, request, {"id": "u"})
+            self.assertEqual(require(request, body["metadata"], "u")["max_handoffs_per_turn"], 5)
+            self.assertNotIn("max_handoffs_per_turn", body)
+            self.assertNotIn("max_handoffs_per_turn", body["metadata"])
             self.assertEqual(require(request, body["metadata"], "u")["base_tool_ids"], [])
             instance.valves.base_skill_ids = ["new-base"]
             instance.valves.tool_result_history_limit = 2

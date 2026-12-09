@@ -116,7 +116,7 @@ class NativeContextTest(context.NativeRouteFixture):
             await self.run_loop(self.request, body, self.user, metadata)
         message = await Chats.get_message_by_id_and_message_id(metadata["chat_id"], metadata["message_id"])
         self.assertIn("DIRECT", message["content"])
-        self.assertFalse(self.request.scope["lite_handoff_router"]["pending"])
+        self.assertNotIn("transition", self.request.scope["lite_handoff_router"])
 
     async def test_final_round_after_handoff(self):
         await self.check_final_round(1)

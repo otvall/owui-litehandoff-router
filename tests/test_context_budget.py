@@ -77,10 +77,10 @@ class PipeContextBudgetTest(IsolatedAsyncioTestCase):
         messages = deepcopy(history)
         draft = {"model": recipient or "base", "metadata": dict(metadata), "messages": messages,
                  "tools": [{"type": "function", "function": tool["spec"]}], **(model_options or {})}
+        state["active_agent"] = recipient
         pipe = Pipe()
         with (
             patch("lite_handoff_router.entrypoints.lite_handoff_router.OWUIAdapter", return_value=adapter),
-            patch("lite_handoff_router.entrypoints.lite_handoff_router.confirmed_target", return_value=recipient),
             patch("lite_handoff_router.execution.prepare_model",
                   AsyncMock(return_value=(draft, {"fixture": tool}))),
         ):

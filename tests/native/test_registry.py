@@ -59,8 +59,8 @@ class NativeRegistryTest(unittest.IsolatedAsyncioTestCase):
         # A model grant alone cannot bypass a revoked base-model grant.
         await AccessGrants.revoke_access(*grants[0])
         with self.assertRaises(Exception):
-            await delegate(adapter, request, one, state, a)
-        self.assertEqual(state["pending"], [])
+            await delegate(adapter, request, one, state, a, call_id="test")
+        self.assertNotIn("transition", state)
         self.assertIsNone(state["active_agent"])
         self.assertEqual(await available(one), set())
         self.assertEqual(await available(multi), {b})

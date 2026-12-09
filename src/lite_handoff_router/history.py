@@ -33,7 +33,8 @@ def audit_fingerprint(record):
 def handoff_evidence(call, result):
     marker = object_value(result.get("content"))
     arguments = object_value((call.get("function") or {}).get("arguments"))
-    if ((call.get("function") or {}).get("name") == "lite_delegate" and marker.get("__lite_delegate__") == "v2"
+    if ((call.get("function") or {}).get("name") == "lite_delegate" and marker.get("__lite_delegate__") == "v3"
+            and type(marker.get("stage")) is int and marker["stage"] >= 1
             and isinstance(marker.get("agent_id"), str) and marker["agent_id"]
             and isinstance(marker.get("request_id"), str) and marker["request_id"]
             and isinstance(marker.get("nonce"), str) and marker["nonce"]
@@ -52,7 +53,7 @@ class Exchange:
     generation: int | None
 
 
-def analyze(messages, *, current_boundary=None, audit=()):
+def analyze(messages, *, current_boundary=None, audit=(), saved_call_ids=None):
     """IDs are scoped by request and assistant batch, never matched globally.
 
     Fresh provenance comes from observed provider calls. Past handoff results
@@ -83,7 +84,9 @@ def analyze(messages, *, current_boundary=None, audit=()):
         marker = evidence[0][1] if len(evidence) == 1 else None
         transition = evidence[0][0] if marker else None
         ambiguous_handoff = turn in incomplete_handoffs or len(evidence) > 1
-        records = list(marker.get("router_calls") or []) if marker else []
+        attempts = {m["request_id"] for _, m in evidence}
+        saved = (saved_call_ids or {}).get(attempts.pop(), {}) if len(attempts) == 1 else {}
+        records = []
         if current_boundary is not None and any(i > current_boundary for i, _, _ in group):
             records += list(audit)
         by_fingerprint = {}
@@ -99,6 +102,9 @@ def analyze(messages, *, current_boundary=None, audit=()):
             if len(unique) == 1:
                 record = next(iter(unique.values()))
                 owner, generation = deepcopy(record.get("executor") or owner), record.get("generation")
+            elif call.get("id") in saved:
+                record = saved[call["id"]]
+                owner, generation = deepcopy(record["executor"]), record["generation"]
             elif not matching and marker and not ambiguous_handoff:
                 owner = {"kind": "router"} if r <= transition else {"kind": "agent", "agent_id": marker["agent_id"]}
             exchanges.append(Exchange(turn, i, n, r, owner, generation))
@@ -184,11 +190,13 @@ def current_profile_reads(state):
 def router_projection(state, tool_names, skill_ids, *, window=None, readable_profiles=()):
     messages = state["source"]
     boundary = state.get("user_boundary", last_user(messages))
-    exchanges = analyze(messages, current_boundary=boundary, audit=state.get("audit", []))
+    exchanges = analyze(messages, current_boundary=boundary, audit=state.get("audit", []),
+                        saved_call_ids=state.get("saved_call_ids"))
     exchanges.sort(key=lambda e: (e.batch, e.call_index))
     selected, overrides, packets, route_stubs = [], {}, {}, {}
     handoffs = historical_handoffs(messages, exchanges, boundary)
-    by_turn = {e.turn: (e, marker) for e, marker in handoffs}
+    assignments = {e.result_index: (e, marker) for e, marker in handoffs}
+    by_turn = {}
     for exchange, marker in handoffs:
         packets[exchange.result_index] = {
             "agent_id": marker["agent_id"],
@@ -209,8 +217,13 @@ def router_projection(state, tool_names, skill_ids, *, window=None, readable_pro
                 selected.append(exchange)
             native_seen.add(record["key"])
             continue
+        if (state.get("stages") and exchange.batch > boundary
+                and exchange.executor != {"kind": "router"}):
+            continue
         call = messages[exchange.batch]["tool_calls"][exchange.call_index]
         content = messages[exchange.result_index].get("content")
+        if exchange.result_index in assignments:
+            by_turn[exchange.turn] = assignments[exchange.result_index]
         destination = by_turn.get(exchange.turn)
         belongs = (destination is not None and exchange.executor == {
             "kind": "agent", "agent_id": destination[1]["agent_id"]})
@@ -278,8 +291,10 @@ def historical_handoffs(messages, exchanges, boundary):
                                   messages[exchange.result_index])
         if marker:
             candidates.setdefault(exchange.turn, []).append((exchange, marker))
-    return [group[0] for group in candidates.values() if len(group) == 1
-            and group[0][0].executor == {"kind": "router"}]
+    return [entry for group in candidates.values()
+            if [m["stage"] for _, m in group] == list(range(1, len(group) + 1))
+            and len({m["request_id"] for _, m in group}) == 1
+            for entry in group if entry[0].executor == {"kind": "router"}]
 
 
 VIZ_START = "@@@VIZ-START"
@@ -369,20 +384,8 @@ def agent_dialogue(state, agent_id, exchanges, boundary):
     historical_turns = {}
     starts = [i for i, m in enumerate(messages)
               if (i == boundary and m.get("role") == "user") or actual_user(m)]
-    for start, end in zip(starts, starts[1:] + [len(messages)]):
-        calls = [(i, n) for i in range(start + 1, end)
-                 for n, call in enumerate(messages[i].get("tool_calls") or [])
-                 if call.get("function", {}).get("name") == "lite_delegate"]
-        if len(calls) != 1:
-            continue
-        batch, ordinal = calls[0]
-        handoff = next((e for e in batches.get(batch, ()) if e.call_index == ordinal
-                        and e.executor == {"kind": "router"}), None)
-        if handoff is None:
-            continue
-        marker = handoff_evidence(messages[batch]["tool_calls"][ordinal], messages[handoff.result_index])
-        if not marker or (start >= boundary and state.get("pending") != [marker]):
-            continue
+    for start, end, handoff, marker, returned in dialogue_stages(state, starts, batches, boundary):
+        batch = handoff.batch
         author = marker["agent_id"]
         owner = {"kind": "agent", "agent_id": author}
         terminal = messages[end - 1]
@@ -411,19 +414,72 @@ def agent_dialogue(state, agent_id, exchanges, boundary):
                         titles.append(visualizer_title(call, by_index.get(ordinal), messages, owner))
         if start < boundary and author != agent_id:
             payload, moved = foreign_turn(state, handoff, end, owner, batches, overrides)
+            if returned is not None:
+                payload = payload or {"agent_id": author, "events": [], "reply": None}
+                payload["result"] = returned
             if payload:
-                call_id = f"lhr_turn_{start}"
+                if marker["stage"] > 1 or returned is not None:
+                    payload["stage"] = marker["stage"]
+                call_id = f"lhr_turn_{start}_{marker['stage']}"
                 anchor = max(exchange.result_index for exchange in batches[batch]) + 1
-                historical_turns[anchor] = [
+                historical_turns.setdefault(anchor, []).extend([
                     {"role": "assistant", "content": "", "tool_calls": [{
                         "id": call_id, "type": "function",
                         "function": {"name": HISTORICAL_AGENT_TURN, "arguments": "{}"},
                     }]},
                     {"role": "tool", "tool_call_id": call_id,
                      "content": json.dumps(payload, ensure_ascii=False)},
-                ]
+                ])
                 overrides.update(dict.fromkeys(moved, ""))
     return overrides, historical_turns
+
+
+def dialogue_stages(state, starts, batches, boundary):
+    messages = state["source"]
+    for start, end in zip(starts, starts[1:] + [len(messages)]):
+        stages = []
+        returns = {}
+        invalid = False
+        for i in range(start + 1, end):
+            group = {e.call_index: e for e in batches.get(i, ())}
+            for n, call in enumerate(messages[i].get("tool_calls") or ()):
+                name = (call.get("function") or {}).get("name")
+                if name not in {"lite_delegate", "return_to_router"}:
+                    continue
+                exchange = group.get(n)
+                if exchange is None:
+                    invalid = True
+                    break
+                result = messages[exchange.result_index]
+                if name == "lite_delegate":
+                    marker = handoff_evidence(call, result)
+                    if (not marker or exchange.executor != {"kind": "router"}
+                            or marker["stage"] != len(stages) + 1
+                            or stages and marker["request_id"] != stages[0][1]["request_id"]):
+                        invalid = True
+                        break
+                    stages.append((exchange, marker))
+                else:
+                    receipt = object_value(result.get("content"))
+                    if (stages and receipt.get("__lite_delegate__") == "v3"
+                            and receipt.get("stage") == len(stages)
+                            and receipt.get("request_id") == stages[-1][1]["request_id"]
+                            and receipt.get("agent_id") == stages[-1][1]["agent_id"]
+                            and exchange.executor == {"kind": "agent", "agent_id": receipt["agent_id"]}):
+                        args = object_value(call["function"].get("arguments"))
+                        returns[len(stages)] = (exchange, args.get("result"))
+        if invalid:
+            continue
+        previous = start
+        for index, (handoff, marker) in enumerate(stages):
+            if start >= boundary and not any(
+                    stage["assignment"]["receipt"] == marker for stage in state.get("stages", ())):
+                continue
+            next_batch = stages[index + 1][0].batch if index + 1 < len(stages) else end
+            returned = returns.get(index + 1)
+            stop = returned[0].result_index + 1 if returned else next_batch
+            yield previous, stop, handoff, marker, returned[1] if returned else None
+            previous = stop - 1
 
 
 def foreign_turn(state, handoff, end, owner, batches, overrides):
@@ -431,7 +487,7 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
     events, moved = [], []
     reply = None
     excluded = READERS | NATIVE_CONTEXT_NAMES | {
-        HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, "lite_delegate", "delegate_task"}
+        HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, "lite_delegate", "return_to_router", "delegate_task"}
     for i in range(handoff.batch, end):
         message = messages[i]
         if message.get("role") != "assistant":
@@ -453,7 +509,7 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
         calls = []
         for exchange in sorted(group, key=lambda item: item.call_index):
             name = exchange_name(messages, exchange)
-            if exchange.executor == owner and exchange.result_index > handoff.result_index and name not in excluded:
+            if exchange.executor == owner and handoff.result_index < exchange.result_index < end and name not in excluded:
                 result = messages[exchange.result_index]
                 if not native_record(state, tool_calls[exchange.call_index], result):
                     calls.append({"tool": name, "status": result_status(result.get("content")),
@@ -468,12 +524,18 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
 def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
     messages = state["source"]
     boundary = state.get("user_boundary", last_user(messages))
-    exchanges = analyze(messages, current_boundary=boundary, audit=state.get("audit", []))
+    exchanges = analyze(messages, current_boundary=boundary, audit=state.get("audit", []),
+                        saved_call_ids=state.get("saved_call_ids"))
     selected = [e for e in exchanges if e.executor == {"kind": "agent", "agent_id": agent_id}
                 and exchange_name(messages, e) in tool_names
                 and exchange_name(messages, e) not in {SKILL_CATALOG, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}
                 and (exchange_name(messages, e) not in READERS
                      or e.batch > boundary and skill_is_current(messages, e, skill_ids))]
+    if state.get("stages"):
+        assigned = state["stages"][-1]["assignment"]["generation"]
+        selected = [e for e in selected if e.batch < boundary or (
+            e.generation is not None and e.generation > assigned
+            and exchange_name(messages, e) != "return_to_router")]
     selected = [e for e in selected if not native_record(
         state, messages[e.batch]["tool_calls"][e.call_index], messages[e.result_index])]
     native_seen = set()

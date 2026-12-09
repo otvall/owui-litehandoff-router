@@ -43,7 +43,7 @@ def saved_handoff_statuses(branch, convert, receipts=()):
         markers = [handoff_evidence(converted[i]["tool_calls"][n], converted[r])
                    for i, n, r in completed_pairs(converted)]
         markers = [marker for marker in markers if marker]
-        if len(markers) != 1:
+        if not markers or [m["stage"] for m in markers] != list(range(1, len(markers) + 1)):
             continue
         status = message.get("status")
         if status not in ("failed", "cancelled", "timed_out"):
@@ -53,8 +53,10 @@ def saved_handoff_statuses(branch, convert, receipts=()):
                           for item in message["output"] if isinstance(item, dict))
             status = ("failed" if message.get("error") or failed else
                       "completed" if message.get("done") is True and not pending else "unknown")
-        key = context_handoff_key(markers[0])
-        statuses[key] = status if key not in statuses or statuses[key] == status else "unknown"
+        for marker in markers:
+            key = context_handoff_key(marker)
+            stage_status = status if marker is markers[-1] else "completed"
+            statuses[key] = stage_status if key not in statuses or statuses[key] == stage_status else "unknown"
     return statuses
 
 
@@ -644,8 +646,9 @@ class OWUIAdapter:
         result = []
         for message in get_message_list(branch or {}, state["user_message_id"]):
             trace = trusted_routing_trace(message, chat_id, message.get("id"), WEBUI_SECRET_KEY)
-            if trace and trace.get("handoff"):
-                result.append(trace["handoff"])
+            if trace:
+                state.setdefault("saved_call_ids", {})[trace["request_id"]] = trace.get("call_ids", {})
+                result.extend(stage["assignment"] for stage in trace.get("stages", ()))
         return result
 
     def stage_approval(self, request, state):
@@ -683,7 +686,7 @@ class OWUIAdapter:
         message = await Chats.get_message_by_id_and_message_id(chat_id, mid) if chat else None
         trace = trusted_routing_trace(message or {}, chat_id, mid, WEBUI_SECRET_KEY)
         checkpoint = (trace or {}).get("approval") or {}
-        if (not trace or trace["router_id"] != state["router_id"] or checkpoint.get("user_id") != user.id
+        if (not trace or message.get("done") is True or trace.get("stopped") or trace["router_id"] != state["router_id"] or checkpoint.get("user_id") != user.id
                 or not state.get("user_message_id") or state["user_message_id"] != checkpoint.get("user_message_id")
                 or message.get("parentId") != state["user_message_id"]):
             raise ValueError("Missing or stale server approval record")
@@ -710,14 +713,32 @@ class OWUIAdapter:
         if sorted(c["id"] for c in audit) != sorted(expected):
             raise ValueError("Incomplete approval evidence")
         state.update(verified_approval=metadata["tool_approval_resume"], active_agent=target, phase="agent" if target else "router", generation=checkpoint["generation"],
-                     audit=audit, routing_trace=trace, router_llm=checkpoint["router_llm"],
+                     audit=[*checkpoint.get("prior_audit", ()), *audit], routing_trace=trace, router_llm=checkpoint["router_llm"],
                      chat_terminal_id=checkpoint["chat_machine"], chat_skill_ids=checkpoint["chat_skills"])
-        if trace.get("handoff"):
-            state.setdefault("saved_handoffs", []).append(trace["handoff"])
-            restore_handoff_receipts(state["source"], [trace["handoff"]])
+        if trace.get("active_agent") != target:
+            raise ValueError("Stale sequential handoff checkpoint")
+        state.update(request_id=trace["request_id"], stage_call_ids=deepcopy(trace.get("call_ids", {})),
+                     stages=deepcopy(trace["stages"]),
+                     max_handoffs_per_turn=trace["limit"], input_file_ids=trace.get("input_file_ids", []))
+        metadata["lite_router"]["request_id"] = state["request_id"]
+        restore_handoff_receipts(state["source"], [stage["assignment"] for stage in state["stages"]])
         if metadata["tool_approval_resume"] == "tools":
             state["approved_tools"] = {c["name"]: expected[c["call_id"]]["tool_id"]
                                        for c in pending_tool_calls(output)}
+
+    async def check_resumed_turn(self, state):
+        """The native Stop endpoint finalizes a pending message outside the Pipe."""
+        from open_webui.env import WEBUI_SECRET_KEY
+        from open_webui.models.chats import Chats
+
+        chat_id, mid = state["chat_id"], state["message_id"]
+        message = await Chats.get_message_by_id_and_message_id(chat_id, mid)
+        trace = trusted_routing_trace(message or {}, chat_id, mid, WEBUI_SECRET_KEY)
+        if (not trace or trace.get("request_id") != state["request_id"]
+                or trace.get("revision") != state["routing_trace"].get("revision")
+                or trace.get("stopped") or message.get("done") is True):
+            state["stopped"] = True
+            raise ValueError("Остановленный или устаревший ход нельзя продолжить.")
 
     async def save_routing_trace(self, state, user):
         chat_id, message_id = state["chat_id"], state["message_id"]
@@ -736,9 +757,18 @@ class OWUIAdapter:
             async with Chats.edit_message_output(chat_id, message_id) as message:
                 if message and message.get("role") == "assistant":
                     snapshot = deepcopy(state["routing_trace"])
+                    saved = trusted_routing_trace(message, chat_id, message_id, WEBUI_SECRET_KEY)
+                    revision = snapshot.get("revision", 0)
+                    if revision and (not saved or saved.get("request_id") != snapshot.get("request_id")
+                                     or saved.get("revision") != revision or saved.get("stopped")):
+                        state["stopped"] = True
+                        return
+                    snapshot["revision"] = revision + 1
                     message["meta"] = {**(message.get("meta") or {}), ROUTING_TRACE: {
                         "trace": snapshot, "signature": routing_trace_signature(snapshot, chat_id, message_id, WEBUI_SECRET_KEY),
                     }}
+            if message and message.get("role") == "assistant":
+                state["routing_trace"]["revision"] = snapshot["revision"]
         except Exception as error:
             logging.getLogger(__name__).warning("Routing trace could not be saved (%s)", type(error).__name__)
 

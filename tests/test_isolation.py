@@ -58,7 +58,7 @@ class IsolationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(adapter.calls[-1]["native"] == "native")
                 self.assertIn("base_tool", adapter.calls[-1]["tools"])
                 self.assertIn("forbidden_tool", adapter.calls[-1]["tools"])
-                marker = await delegate(adapter, request, User(), state, target)
+                marker = await delegate(adapter, request, User(), state, target, call_id="d")
                 body["messages"] += [
                     {"role": "assistant", "tool_calls": [call("lite_delegate", "d", {"agent_id": target})]},
                     {"role": "tool", "tool_call_id": "d", "content": marker},

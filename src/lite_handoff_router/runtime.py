@@ -15,7 +15,7 @@ RECEIPT = "lite_router"
 
 def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, skill_ids,
           *, context_policy=None, chat_skill_ids=(),
-          routing_skill_id=""):
+          routing_skill_id="", max_handoffs_per_turn=1):
     chat_terminal_id = body.get("machine_id", body.get("terminal_id"))
     # Lite resolves the machine when preparing the current executor. Consuming
     # the selection here keeps native preprocessing from appending its project
@@ -32,7 +32,8 @@ def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, ski
         "base_skill_ids": list(skill_ids), "source": deepcopy(body.get("messages", [])),
         "chat_skill_ids": list(chat_skill_ids),
         "routing_skill_id": routing_skill_id,
-        "phase": "router", "pending": [], "active_agent": None,
+        "phase": "router", "active_agent": None,
+        "max_handoffs_per_turn": max_handoffs_per_turn, "stages": [],
         "skill_scope": None,
         "original_source": deepcopy(body.get("messages", [])),
         "user_boundary": next((i for i in range(len(body.get("messages", [])) - 1, -1, -1)
@@ -46,7 +47,7 @@ def begin(request, body, metadata, user_id, registry, diagnostics, tool_ids, ski
     # chat.py/functions.py shallow-copy metadata. Establish the shared Tool
     # registry before that happens, so the outer native loop observes updates.
     metadata["tools"] = {}
-    for field in ("tool_ids", "skill_ids", "base_tool_ids", "base_skill_ids"):
+    for field in ("tool_ids", "skill_ids", "base_tool_ids", "base_skill_ids", "max_handoffs_per_turn"):
         metadata.pop(field, None)
         body.pop(field, None)
     metadata.pop("lite_skill_scope", None)

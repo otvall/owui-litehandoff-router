@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 from lite_handoff_router.observation import observe_response
-from lite_handoff_router.protocol import confirmed_target, delegate_tool
+from lite_handoff_router.protocol import confirmed_transition, delegate_tool
 from lite_handoff_router.runtime import begin
 
 
@@ -58,25 +58,25 @@ class NativeDelegateArgumentsTest(unittest.IsolatedAsyncioTestCase):
                     {"role": "assistant", "tool_calls": [call]},
                     {"role": "tool", "tool_call_id": call["id"], "content": result},
                 ]
-                self.assertEqual(confirmed_target(state, messages), "a")
+                self.assertEqual(confirmed_transition(state, messages)["arguments"]["agent_id"], "a")
 
     async def test_machine_override_fails_before_target_selection(self):
         for extra in ({"machine_id": "other"}, {"url": "http://other.invalid"}):
             _, result, state, *_ = await self.invoke({"agent_id": "a", **extra})
             self.assertIn("arguments", result["error"])
-            self.assertEqual(state["pending"], [])
+            self.assertNotIn("transition", state)
 
     async def test_extra_task_cannot_hide_another_tool_call(self):
         _, result, state, *_ = await self.invoke({"agent_id": "a", "task": "ignored"}, extra_call=True)
         self.assertIn("only Tool call", result["error"])
-        self.assertEqual(state["pending"], [])
+        self.assertNotIn("transition", state)
 
     async def test_extra_task_cannot_change_observed_destination(self):
         _, result, state, *_ = await self.invoke({"agent_id": "a", "task": "ignored"}, observed_agent="b")
         self.assertIn("arguments", result["error"])
-        self.assertEqual(state["pending"], [])
+        self.assertNotIn("transition", state)
 
     async def test_extra_task_cannot_bypass_agent_registry(self):
         _, result, state, *_ = await self.invoke({"agent_id": "unlisted", "task": "ignored"})
         self.assertIn("exact Workspace Model ID", result["error"])
-        self.assertEqual(state["pending"], [])
+        self.assertNotIn("transition", state)

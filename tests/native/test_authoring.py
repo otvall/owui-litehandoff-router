@@ -577,8 +577,9 @@ class NativeAuthoringTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history["events"], [{"tool": "lite_delegate", "result_recorded": True}])
 
         state = {"chat_id": chat_id, "message_id": "a", "generation": 2,
+                 "stages": [], "active_agent": None, "max_handoffs_per_turn": 1,
                  "registry": {"agent": {"agent_id": "agent", "skill_id": "route", "path": "profiles/a.md"}},
-                 "routing_trace": {"source": {"version_id": "historic"}, "events": []}}
+                 "routing_trace": {"version": 3, "source": {"version_id": "historic"}, "events": []}}
         adapter = OWUIAdapter()
         await record_routing_event(adapter, state, admin, "profile_read", "failed", "agent")
         await record_routing_event(adapter, state, admin, "profile_read", "completed", "agent")

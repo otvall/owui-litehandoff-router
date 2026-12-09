@@ -18,7 +18,7 @@ class NativeHandoffHistoryTest(unittest.IsolatedAsyncioTestCase):
         suffix = uuid4().hex
         actor = await Users.insert_new_user(suffix, "History actor", suffix + "@example.test", role="user")
         other = await Users.insert_new_user(suffix + "-other", "Other actor", suffix + "-other@example.test", role="user")
-        marker = {"__lite_delegate__": "v2", "agent_id": "agent-a", "request_id": suffix,
+        marker = {"__lite_delegate__": "v3", "stage": 1, "agent_id": "agent-a", "request_id": suffix,
                   "nonce": suffix, "router_calls": []}
         output = [
             {"type": "function_call", "id": "fc", "call_id": "d", "name": "lite_delegate",

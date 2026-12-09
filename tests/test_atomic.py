@@ -63,14 +63,17 @@ class AtomicTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(lite_handoff_router, "OWUIAdapter", return_value=adapter):
             await pipe.pipe(body, request, {"id": "u"}, metadata)
             old_tools, old_names = metadata["tools"], set(metadata["tools"])
-            marker = await delegate(adapter, request, User(), state, "a")
-            continuation = {**body, "messages": body["messages"] + [
-                {"role": "assistant", "tool_calls": [call("lite_delegate", "d", {"agent_id": "a"})]},
-                {"role": "tool", "tool_call_id": "d", "content": marker},
-            ]}
+            async def attempt():
+                marker = await delegate(adapter, request, User(), state, "a", call_id="d")
+                continuation = {**body, "messages": body["messages"] + [
+                    {"role": "assistant", "tool_calls": [call("lite_delegate", "d", {"agent_id": "a"})]},
+                    {"role": "tool", "tool_call_id": "d", "content": marker},
+                ]}
+                return await pipe.pipe(continuation, request, {"id": "u"}, metadata)
+
             adapter.fail = True
             with self.assertRaisesRegex(ValueError, "filter failed"):
-                await pipe.pipe(continuation, request, {"id": "u"}, metadata)
+                await attempt()
             self.assertIsNone(state["active_agent"])
             self.assertIs(metadata["tools"], old_tools)
             self.assertEqual(set(metadata["tools"]), old_names)
@@ -78,7 +81,7 @@ class AtomicTest(unittest.IsolatedAsyncioTestCase):
             adapter.fail = False
             adapter.bad_name = True
             with self.assertRaisesRegex(ValueError, "schema name"):
-                await pipe.pipe(continuation, request, {"id": "u"}, metadata)
+                await attempt()
             self.assertIsNone(state["active_agent"])
             self.assertIs(metadata["tools"], old_tools)
             self.assertEqual(set(metadata["tools"]), old_names)
@@ -87,7 +90,7 @@ class AtomicTest(unittest.IsolatedAsyncioTestCase):
                 adapter.redirect = mutation
                 sent = len(adapter.calls)
                 with self.assertRaisesRegex(ValueError, error):
-                    await pipe.pipe(continuation, request, {"id": "u"}, metadata)
+                    await attempt()
                 self.assertIsNone(state["active_agent"])
                 self.assertIs(metadata["tools"], old_tools)
                 self.assertEqual(len(adapter.calls), sent)
@@ -96,7 +99,7 @@ class AtomicTest(unittest.IsolatedAsyncioTestCase):
                     adapter.session.close.assert_awaited_once()
                     self.assertNotIn("inlet", request.scope["lite_handoff_mcp"])
             adapter.redirect = False
-            await pipe.pipe(continuation, request, {"id": "u"}, metadata)
+            await attempt()
             observed = await metadata["tools"]["a_tool"]["callable"]()
             self.assertIn("INLET_EDIT", str(observed))
             self.assertNotIn("ROUTER_PROMPT", str(observed))

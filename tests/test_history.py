@@ -16,7 +16,7 @@ VIZ_PLACEHOLDER = "[Визуализация доступна в исходно�
 
 
 def turn(agent, value):
-    marker = {"__lite_delegate__": "v2", "agent_id": agent, "request_id": "request-" + agent,
+    marker = {"__lite_delegate__": "v3", "stage": 1, "agent_id": agent, "request_id": "request-" + agent,
               "nonce": "server-receipt", "router_calls": []}
     return [
         {"role": "user", "content": "task " + agent},
@@ -50,7 +50,7 @@ class HistoryTest(unittest.TestCase):
         current = turn("analyst", "current")
         current[1]["content"] = "Routing the follow-up to the analyst."
         state = {"source": history + current, "user_boundary": len(history),
-                 "pending": [json.loads(current[2]["content"])]}
+                 "stages": [{"assignment": {"receipt": json.loads(current[2]["content"]), "generation": 0}}]}
         source = copy.deepcopy(state["source"])
 
         view = agent_projection(state, "analyst", {"lookup"}, set())
@@ -152,6 +152,7 @@ class HistoryTest(unittest.TestCase):
         ]
         original = copy.deepcopy(messages)
         state = {"source": messages, "user_boundary": len(messages) - 1, "audit": []}
+        state["saved_call_ids"] = json.loads(FIXTURE.read_text())["saved_call_ids"]
         view = router_projection(state, {"base_helper", "lite_delegate"}, set())
         self.assertIn("AGENT_RESULT_42", str(view))
         self.assertIn("ROUTER_BASE_RESULT", str(view))
@@ -209,7 +210,7 @@ class HistoryTest(unittest.TestCase):
     def test_grouped_generation_ownership_preserves_router_calls_after_delegate(self):
         messages = json.loads(FIXTURE.read_text())["messages"]
         original = copy.deepcopy(messages)
-        exchanges = analyze(messages)
+        exchanges = analyze(messages, saved_call_ids=json.loads(FIXTURE.read_text())["saved_call_ids"])
         owners = {messages[e.batch]["tool_calls"][e.call_index]["id"]: e.executor for e in exchanges}
         self.assertEqual(owners["base"], {"kind": "router"})
         self.assertEqual(owners["lookup"], {"kind": "agent", "agent_id": "agent-a"})
@@ -250,3 +251,31 @@ class HistoryTest(unittest.TestCase):
         self.assertIn("OLD_RESULT", str(state["source"]))
         self.assertEqual(state["source"][-1], image)
         self.assertEqual(state["source"][state["user_boundary"]]["files"], [{"id": "file"}])
+
+    def test_reopened_a_b_a_groups_work_and_returns_by_stage(self):
+        messages = [{"role": "user", "content": "question"}]
+        owners = {}
+        def exchange(name, args, result, actor):
+            key = str(len(messages))
+            messages.extend([{"role": "assistant", "tool_calls": [call(name, key, args)]},
+                             {"role": "tool", "tool_call_id": key, "content": result}])
+            owners[key] = {"generation": len(messages), "executor": actor}
+        for stage, agent in enumerate(("a", "b", "a"), 1):
+            marker = {"__lite_delegate__": "v3", "request_id": "turn", "stage": stage,
+                      "agent_id": agent, "nonce": "assignment-" + str(stage)}
+            exchange("lite_delegate", {"agent_id": agent}, json.dumps(marker), {"kind": "router"})
+            actor = {"kind": "agent", "agent_id": agent}
+            exchange("lookup", {}, "private-" + str(stage), actor)
+            if stage < 3:
+                exchange("return_to_router", {"result": "result-" + str(stage)},
+                         json.dumps({**marker, "nonce": "return-" + str(stage)}), actor)
+        messages.extend([{"role": "assistant", "content": "final answer"}, {"role": "user", "content": "next"}])
+        state = {"source": messages, "saved_call_ids": {"turn": owners}}
+        view = agent_projection(state, "c", set(), set())
+        packets = [json.loads(view[r]["content"]) for i, n, r in completed_pairs(view)
+                   if view[i]["tool_calls"][n]["function"]["name"] == HISTORICAL_AGENT_TURN]
+        self.assertEqual([(p["stage"], p["agent_id"]) for p in packets], [(1, "a"), (2, "b"), (3, "a")])
+        self.assertEqual([p.get("result") for p in packets], ["result-1", "result-2", None])
+        self.assertEqual(packets[-1]["reply"], "final answer")
+        self.assertNotIn("private-", str(view))
+        self.assertEqual([p["events"][0]["calls"][0]["tool"] for p in packets], ["lookup"] * 3)

@@ -135,7 +135,7 @@ class SkillCatalogContextTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(forbidden, catalog_result(agent["messages"]))
                 self.assertEqual(state["source"], original)
                 self.assertEqual(state["audit"], [])
-                self.assertEqual(state["pending"], [])
+                self.assertNotIn("transition", state)
 
     async def test_agents_without_skills_receive_neither_catalog_nor_reading_instructions(self):
         request, body, metadata, state = self.setup(0)

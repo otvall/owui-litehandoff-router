@@ -5,7 +5,7 @@ from copy import deepcopy
 from .agent_history_block import pack_agent_history
 from .context_budget import check_context_budget, estimate_context_budget, input_budget, shorten_current_tool_results
 from .context_policy import summary_model_id
-from .observation import check_initial_stream, observe_response, routing_completion_status
+from .observation import check_initial_stream, intermediate_response, observe_response, routing_completion_status
 from .prompt_usage import last_prompt_tokens, prompt_token_count, remember_prompt_usage
 from .protocol import last_user
 from .provider_errors import ProviderContextOverflow
@@ -106,6 +106,10 @@ class CompletionContext:
         return count
 
     async def send(self):
+        if self.state.get("stopped"):
+            raise ValueError("Ход остановлен.")
+        if self.state.get("verified_approval"):
+            await self.adapter.check_resumed_turn(self.state)
         response = await self.adapter.complete(self.request, self.draft, self.user)
         messages = self.draft["messages"]
         if self.summary or any(message.get("role") == "tool" for message in messages[last_user(messages) + 1:]):
@@ -148,22 +152,29 @@ class CompletionContext:
         async def record_outcome(status):
             trace = self.state["routing_trace"]
             trace.pop("approval", None)
+            if status == "cancelled":
+                self.state["stopped"] = trace["stopped"] = True
             if status == "tools_pending":
                 trace["approval"] = checkpoint_calls(
                     self.state, self.state.get("router_llm"), self.draft["metadata"]["tools"])
 
             await record_routing_event(self.adapter, self.state, self.user, "execution", status, self.target)
+            if self.state.get("stopped"):
+                trace.pop("approval", None)
             if trace.get("approval") and self.state.get("chat_id") and self.state.get("message_id"):
                 self.adapter.stage_approval(self.request, self.state)
 
         usage_handler = record_usage if self.target or self.summary else None
         trace_handler = record_outcome if self.state.get("routing_trace") is not None else None
+        stages = self.state.get("stages", [])
+        intermediate = self.target and stages and stages[-1]["mode"] == "intermediate"
         if hasattr(response, "body_iterator"):
-            return observe_response(response, self.state, executor, on_usage=usage_handler, on_finish=trace_handler)
+            observed = observe_response(response, self.state, executor, on_usage=usage_handler, on_finish=trace_handler)
+            return intermediate_response(observed) if intermediate else observed
         if usage_handler:
             await usage_handler(response.get("usage") if isinstance(response, dict) else None)
         observed = observe_response(response, self.state, executor)
         if trace_handler:
             status = routing_completion_status(response) if isinstance(response, dict) else None
             await trace_handler(status or "incomplete")
-        return observed
+        return intermediate_response(observed) if intermediate else observed
