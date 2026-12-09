@@ -12,14 +12,14 @@ from lite_handoff_router.owui_adapter import OWUIAdapter
 
 class NativeParallelTest(unittest.IsolatedAsyncioTestCase):
     async def test_native_contracts_and_no_other_runtime_native_imports(self):
-        from open_webui.utils.subagents import _build_request
+        from open_webui.utils.subagents import delegate
         from open_webui.models.chats import Chats
         from open_webui.tasks import stop_task
 
-        for operation in (_build_request, Chats.get_internal_chat_ids_by_parent_id,
+        for operation in (delegate, Chats.get_internal_chat_ids_by_parent_id,
                           Chats.get_message_by_id_and_message_id, stop_task):
             self.assertTrue(inspect.iscoroutinefunction(operation))
-        self.assertIn('internal', inspect.signature(_build_request).parameters)
+        self.assertIn('background', inspect.signature(delegate).parameters)
         root=Path(__file__).resolve().parents[2]/'src/lite_handoff_router'
         for path in root.rglob('*.py'):
             # authoring.py belongs to the separate Skill-author Tool, not the
@@ -43,19 +43,16 @@ class NativeParallelTest(unittest.IsolatedAsyncioTestCase):
         await Chats.insert_new_chat(cid,user.id,ChatForm(chat={'history':{'currentId':mid,
             'messages':{mid:{'id':mid,'role':'assistant','content':'','done':False}}}}))
         before=await Config.get('subagents.enable',False)
-        permissions = await Config.get("user.permissions")
         try:
-            await Config.upsert({"subagents.enable": True, "user.permissions": {"features": {"subagents": True}}})
+            await Config.upsert({'subagents.enable':True})
             metadata={'chat_id':cid,'message_id':mid,'params':{'tool_approval_mode':'full'}}
             self.assertIsNone(await adapter.parallel_reason(None,metadata,user))
             self.assertIn('saved chat',await adapter.parallel_reason(None,{'chat_id':'local:temp'},user))
             self.assertIn('approval',await adapter.parallel_reason(None,{**metadata,'params':{'tool_approval_mode':'ask'}},user))
-            await Config.upsert({"user.permissions": {"features": {"subagents": False}}})
-            self.assertIn("permission", await adapter.parallel_reason(None, metadata, user))
             await Config.upsert({'subagents.enable':False})
             self.assertIn('subagents.enable',await adapter.parallel_reason(None,metadata,user))
         finally:
-            await Config.upsert({"subagents.enable": before, "user.permissions": permissions})
+            await Config.upsert({'subagents.enable':before})
 
     async def test_internal_chats_stay_hidden_from_native_folder_queries(self):
         from open_webui.models.chats import Chats, ChatForm

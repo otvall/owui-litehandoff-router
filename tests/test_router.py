@@ -75,17 +75,17 @@ class RouterTest(unittest.IsolatedAsyncioTestCase):
         adapter.terminal_tools = terminal_tools
         request = SimpleNamespace(scope={}, state=SimpleNamespace(), app=SimpleNamespace(state=SimpleNamespace(
             MODELS={"llm": {"owned_by": "openai"}})))
-        body = {"model": "router", "messages": [], "machine_id": "chat-terminal"}
+        body = {"model": "router", "messages": [], "terminal_id": "chat-terminal"}
         metadata = {}
         state = begin(request, body, metadata, "u", {}, [], [], [])
-        # Lite consumes the route selection before native machine preprocessing.
-        self.assertNotIn("machine_id", body)
+        # Native middleware moves the UI selection from the body to metadata.
+        metadata["terminal_id"] = body.pop("terminal_id")
         draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {})
         self.assertIn("run_command", tools)
-        self.assertEqual(draft["metadata"]["machine_id"], "chat-terminal")
+        self.assertEqual(draft["metadata"]["terminal_id"], "chat-terminal")
         model["info"]["meta"]["terminalId"] = "default-terminal"
         draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {})
-        self.assertEqual(draft["metadata"]["machine_id"], "chat-terminal")
+        self.assertEqual(draft["metadata"]["terminal_id"], "chat-terminal")
         model["info"]["meta"]["capabilities"]["terminal"] = False
         draft, tools = await prepare_model(adapter, request, body, User(), metadata, state, "llm", {})
         self.assertNotIn("run_command", tools)

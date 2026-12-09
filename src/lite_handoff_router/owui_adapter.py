@@ -1,13 +1,11 @@
 """All imports of Open WebUI internal APIs live behind this boundary."""
 
 import asyncio
-from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
 import logging
-import time
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from .binding import bind_tool_context
 from .context_policy import summary_model_id
@@ -20,7 +18,6 @@ from .registry import ids
 from .routing_trace import ROUTING_TRACE, routing_trace_signature
 from .provider_errors import provider_error
 from .summary_response import SummaryGenerationError, summary_response_text
-from .terminals import is_machine_ref
 
 
 def as_dict(value):
@@ -67,7 +64,7 @@ class OWUIAdapter:
         selected = ids(body.get("skill_ids") or [])
         mentioned = sorted(extract_skill_ids_from_messages([current] if current else []))
         # Terminal Skills retain their native terminal scope and reader contract.
-        return [sid for sid in ids(selected + mentioned) if not is_machine_ref(sid)]
+        return [sid for sid in ids(selected + mentioned) if not sid.startswith("terminal:")]
 
     async def historical_handoff_statuses(self, request, metadata, state, user):
         """Read terminal evidence from this saved branch, never from client metadata."""
@@ -391,63 +388,50 @@ class OWUIAdapter:
             connection, request, actor, server_id=server_id, metadata=metadata)
 
     async def terminal_access(self, request, identifier, owner):
-        from open_webui.utils import machines, tools
+        from open_webui.utils import tools
 
-        if not self.servers_enabled():
-            raise ValueError("Required model terminal unavailable: " + identifier)
-        if identifier.startswith("template:"):
-            connection, _ = await machines.template_connection(owner, identifier)
-            return connection
-        connections = await tools.Config.get("machines.connections", []) or []
+        connections = await tools.Config.get("terminal_server.connections", []) or []
         connection = next((c for c in connections if c.get("id") == identifier), None)
         groups = await self.member_groups(owner)
-        if (not connection or not connection.get("enabled", True)
+        if (not self.servers_enabled() or not connection or not connection.get("enabled", True)
                 or not await tools.has_connection_access(owner, connection, groups)):
             raise ValueError("Required model terminal unavailable or denied: " + identifier)
-        if machines.is_terminal_orchestrator(connection):
-            raise ValueError("Select a machine template: " + identifier)
         return connection
 
-    async def terminal_server(self, request, identifier, owner, actor, metadata):
-        from open_webui.utils import machines, tools
+    async def terminal_server(self, request, identifier, owner, metadata):
+        from open_webui.utils import tools
+        from open_webui.utils.terminals import (
+            terminal_context_available, terminal_context_config, terminal_context_id, get_terminal_server_url)
 
         connection = await self.terminal_access(request, identifier, owner)
-        if identifier.startswith("template:") or owner.id == actor.id:
-            connection = await machines.find_machine_connection(actor, identifier, metadata, request=request)
-            if not connection or connection.get("instance_user_id", actor.id) != actor.id:
-                raise ValueError("Machine is unavailable in the execution user's context: " + identifier)
-            if (connection.get("scope") == "chat"
-                    and (connection.get("machine_context") or {}).get("chat_id") != metadata.get("chat_id")):
-                raise ValueError("Machine resolved outside the current chat context: " + identifier)
-
-        headers, cookies = await self.terminal_headers(request, identifier, connection, actor, metadata)
-        url = machines.get_machine_url(connection)
-        if connection.get("template_id"):
-            openapi = await tools.get_tool_server_data(url.rstrip("/") + "/openapi.json", headers)
-            data = {"openapi": openapi, "specs": tools.convert_openapi_to_tool_payload(openapi)}
-        else:
-            data = next((server for server in await tools.get_machines(request)
-                         if server.get("id") == identifier and server.get("url") == url), None)
+        context_id = terminal_context_id(connection, metadata, "chat")
+        context = terminal_context_config(connection, "chat")
+        if not terminal_context_available(connection, "chat") or (
+                isinstance(context, dict) and context.get("context_id") == "chat_id" and not context_id):
+            raise ValueError("Model terminal requires an available saved chat context: " + identifier)
+        data = next((s for s in await tools.get_terminal_servers(request) if s.get("id") == identifier), None)
         if not data or not data.get("specs"):
             raise ValueError("Required model terminal has no available Tools: " + identifier)
-        return connection, {**data, "url": url}, headers, cookies
+        return connection, {**data, "url": get_terminal_server_url(connection)}, context_id
 
-    async def terminal_headers(self, request, identifier, connection, actor, metadata):
-        from open_webui.utils.machines import machine_headers
+    async def terminal_headers(self, request, identifier, connection, actor, metadata, context_id):
+        from open_webui.utils.terminals import TERMINAL_CONTEXT_HEADER
 
         auth = connection.get("auth_type", "bearer")
         if auth not in {"bearer", "session", "system_oauth", "none"}:
             raise ValueError("Unsupported terminal authorization: " + str(auth))
         headers, cookies = await self.server_headers(
             request, connection, actor, identifier, metadata, require_user_auth=True)
-        for name in list(headers):
-            if name.lower().startswith(("x-terminal-", "x-workspace-")) or name.lower() in {
-                    "x-user-id", "x-session-id"}:
-                headers.pop(name)
-        headers.update(machine_headers(connection))
         headers.update({"Content-Type": "application/json", "X-User-Id": actor.id})
+        # A connection's custom headers cannot override trusted execution routing.
+        for name in list(headers):
+            if name.lower() in {"x-user-id", "x-session-id", TERMINAL_CONTEXT_HEADER.lower()}:
+                headers.pop(name)
+        headers["X-User-Id"] = actor.id
         if metadata.get("chat_id"):
             headers["X-Session-Id"] = metadata["chat_id"]
+        if context_id:
+            headers[TERMINAL_CONTEXT_HEADER] = context_id
         return headers, cookies
 
     async def terminal_tools(self, request, identifier, owner, extra):
@@ -455,32 +439,23 @@ class OWUIAdapter:
 
         actor = await self.user(extra["__user__"]["id"])
         metadata = {key: extra.get("__metadata__", {}).get(key) for key in ("chat_id", "message_id")}
-        metadata["machine_id"] = identifier
-        metadata["model_id"] = (extra.get("__model__") or {}).get("id")
-        connection, data, headers, cookies = await self.terminal_server(request, identifier, owner, actor, metadata)
-        service = data.get("service", "open_terminal")
+        connection, data, context_id = await self.terminal_server(request, identifier, owner, metadata)
+        headers, cookies = await self.terminal_headers(request, identifier, connection, actor, metadata, context_id)
         if (connection.get("config") or {}).get("working_directory_context", True):
-            cwd, prompt = await asyncio.gather(tools.get_machine_cwd(data["url"], headers, cookies, service),
-                                              tools.get_machine_system_prompt(data["url"], headers, cookies, service))
+            cwd, prompt = await asyncio.gather(tools.get_terminal_cwd(data["url"], headers, cookies),
+                                              tools.get_terminal_system_prompt(data["url"], headers, cookies))
         else:
-            cwd, prompt = None, await tools.get_machine_system_prompt(data["url"], headers, cookies, service)
-
-        verify_binding = extra.get("__verify_terminal_binding__")
+            cwd, prompt = None, await tools.get_terminal_system_prompt(data["url"], headers, cookies)
 
         def operation(name):
             async def invoke(**kwargs):
                 current_owner = await self.user(owner.id)
-                current_actor = await self.user(actor.id)
-                _, current_data, fresh_headers, fresh_cookies = await self.terminal_server(
-                    request, identifier, current_owner, current_actor, metadata)
-                if not any(spec.get("name") == name for spec in current_data["specs"]):
+                current, current_data, context = await self.terminal_server(request, identifier, current_owner, metadata)
+                if not any(s.get("name") == name for s in current_data.get("specs", [])):
                     raise ValueError("Model terminal Tool is no longer available: " + name)
-                if verify_binding is not None:
-                    authority = await verify_binding()
-                    if authority.id != owner.id:
-                        raise ValueError("Machine resource authority changed before execution")
-                if asyncio.current_task().cancelling():
-                    raise asyncio.CancelledError
+                current_actor = await self.user(actor.id)
+                fresh_headers, fresh_cookies = await self.terminal_headers(
+                    request, identifier, current, current_actor, metadata, context)
                 if name == "display_file":
                     kwargs.pop("page", None)
                 return await tools.execute_tool_server(url=current_data["url"], headers=fresh_headers,
@@ -498,7 +473,7 @@ class OWUIAdapter:
                 tools.get_builtin_tool_spec(tools.display_file) if name == "display_file" else deepcopy(spec))
             if name == "run_command" and cwd:
                 schema["description"] = schema.get("description", "") + "\n\nThe current working directory is: " + cwd
-            result[name] = {"tool_id": "machine:" + identifier, "type": "terminal", "spec": schema,
+            result[name] = {"tool_id": "terminal:" + identifier, "type": "terminal", "spec": schema,
                             "callable": await self.bind(operation(name), {})}
         if not result:
             raise ValueError("Required model terminal has no permitted server Tools: " + identifier)
@@ -602,7 +577,6 @@ class OWUIAdapter:
     async def parallel_reason(self, request, metadata, user):
         from open_webui.models.chats import Chats
         from open_webui.models.config import Config
-        from open_webui.utils.access_control import has_permission
 
         try:
             UUID(str(metadata.get("chat_id", "")))
@@ -610,9 +584,6 @@ class OWUIAdapter:
             return "Parallel tasks require a saved chat"
         if not await Config.get("subagents.enable", False):
             return "Parallel tasks require subagents.enable in OWUI"
-        if user.role != "admin" and not await has_permission(
-                user.id, "features.subagents", await Config.get("user.permissions")):
-            return "Parallel tasks require the Open WebUI subagents permission"
         if metadata.get("params", {}).get("tool_approval_mode", "full") != "full":
             return "Parallel tasks cannot resume tool approval pauses; use a supported approval policy"
         parent = await Chats.get_chat_by_id(metadata["chat_id"])
@@ -631,71 +602,22 @@ class OWUIAdapter:
 
         try:
             UUID(str(file_id))
-            row = as_dict(await get_file_by_id(file_id, user=user, db=None))
-            path = await asyncio.to_thread(Storage.get_file, row["path"]) if row.get("path") else None
+            row = await get_file_by_id(file_id, user=user, db=None)
+            path = await asyncio.to_thread(Storage.get_file, row.path) if row.path else None
             if not path or not Path(path).is_file():
                 raise ValueError("Original upload is missing")
         except Exception as error:
             raise ValueError("OWUI file unavailable or denied: " + str(file_id)) from error
-        return {"type": "file", "id": row["id"], "name": (row.get("meta") or {}).get("name") or row["filename"],
-                "url": "/api/v1/files/" + row["id"] + "/content"}
+        return {"type": "file", "id": row.id, "name": (row.meta or {}).get("name") or row.filename,
+                "url": "/api/v1/files/" + row.id + "/content"}
 
     async def native_delegate(self, request, user, metadata, task, file_ids):
-        from open_webui.models.config import Config
+        from open_webui.utils.subagents import delegate
 
-        limit = int(await Config.get("subagents.max_concurrent") or -1)
-        capacity = nullcontext()
-        if limit != -1:
-            state = request.app.state
-            setting, slots = getattr(state, "lite_subagent_slots", (None, None))
-            if setting != limit:
-                slots = asyncio.Semaphore(max(1, limit))
-                state.lite_subagent_slots = (limit, slots)
-            capacity = slots
-        async with capacity:
-            return await self.dispatch_native_child(request, user, metadata, task, file_ids)
-
-    async def dispatch_native_child(self, request, user, metadata, task, file_ids):
-        from open_webui.models.chats import ChatForm, Chats
-        from open_webui.models.config import Config
-        from open_webui.socket.main import sio
-        from open_webui.tasks import create_task
-        from open_webui.utils.subagents import _build_request
-
-        child_id, user_message_id, reply_id = (str(uuid4()) for _ in range(3))
-        model_id = metadata["model_id"]
-        timestamp = int(time.time())
-        files = [file for file in metadata.get("files", []) if file["id"] in file_ids]
-        user_message = {"id": user_message_id, "parentId": None, "childrenIds": [reply_id],
-                        "role": "user", "content": task, "files": files, "timestamp": timestamp}
-        reply = {"id": reply_id, "parentId": user_message_id, "childrenIds": [], "role": "assistant",
-                 "model": model_id, "content": "", "done": False, "timestamp": timestamp}
-        child_request = await _build_request(request, user.id, internal=True)
-        child_request.state.chat_context = metadata["chat_context"]
-        limit = await Config.get("subagents.max_iterations")
-        if limit:
-            child_request.state.max_tool_call_iterations = int(limit)
-        child = await Chats.insert_new_chat(child_id, user.id, ChatForm(chat={
-            "title": " ".join(task.split())[:60], "models": [model_id],
-            "history": {"currentId": reply_id, "messages": {user_message_id: user_message, reply_id: reply}},
-            "files": files,
-        }), internal_meta={"internal": True, "type": "subagent", "mode": "foreground",
-                           "parent_chat_id": metadata["chat_id"], "parent_message_id": metadata["message_id"]})
-        if not child:
-            raise RuntimeError("Failed to create the native execution chat")
-        metadata["native_identity"]["child"] = (child_id, reply_id)
-        await sio.emit("events", {"chat_id": metadata["chat_id"], "data": {"type": "chat:children"}},
-                       room=f"user:{user.id}")
-        form_data = {
-            "model": model_id, "stream": True, "chat_id": child_id, "id": reply_id,
-            "session_id": metadata.get("session_id") or f"subagent:{child_id}",
-            "user_message": user_message, "messages": [{"role": "user", "content": task}],
-            "files": files, "params": metadata["chat_context"].get("params", {}), "background_tasks": {},
-        }
-        _, child_task = await create_task(
-            request.app.state.redis, request.app.state.CHAT_COMPLETION_HANDLER(child_request, form_data, user=user),
-            id=child_id)
-        return await child_task
+        return await delegate(task, "", False, request=request, user_data=user.model_dump(),
+                              metadata=metadata, file_ids=file_ids,
+                              parent_chat_id=metadata["chat_id"],
+                              parent_message_id=metadata["message_id"])
 
     async def child(self, child_id, user):
         from open_webui.models.chats import Chats

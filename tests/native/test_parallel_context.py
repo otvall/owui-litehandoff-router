@@ -32,11 +32,7 @@ class NativeParallelContextTest(unittest.IsolatedAsyncioTestCase):
         from open_webui.utils.tools import get_tool_specs
 
         await Config.seed_defaults(DEFAULT_CONFIG)
-        permissions = await Config.get("user.permissions")
-        self.addAsyncCleanup(Config.upsert, {"user.permissions": permissions})
-        await Config.upsert({"chat.context_compaction.enable": False, "subagents.enable": True,
-                             "user.permissions": {**permissions, "features": {
-                                 **permissions.get("features", {}), "subagents": True}}})
+        await Config.upsert({"chat.context_compaction.enable": False, "subagents.enable": True})
         suffix = uuid4().hex[:10]
         self.user = await Auths.insert_new_auth(suffix + "@worker.example.test", "unused-test-password",
                                                 "Worker test", role="admin")

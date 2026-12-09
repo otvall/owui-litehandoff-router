@@ -4,13 +4,9 @@ import unittest
 
 
 class NativeHistoryTest(unittest.TestCase):
-    def test_grouped_fixture_matches_native_converter(self):
+    def test_grouped_fixture_matches_actual_v0123_converter(self):
         from open_webui.utils.misc import convert_output_to_messages
 
         fixture = json.loads((Path(__file__).parents[1] / "fixtures/owui_0123_grouped.json").read_text())
         actual = convert_output_to_messages(fixture["output"], raw=True, flatten_tool_images=True)
-        expected = fixture["messages"][1:]
-        for message in expected:
-            if message.get("tool_calls") and message.get("content") == "":
-                message["content"] = None
-        self.assertEqual(actual, expected)
+        self.assertEqual(actual, fixture["messages"][1:])

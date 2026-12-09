@@ -12,8 +12,7 @@ from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, router_pr
 from .protocol import delegate_tool, last_user
 from .parallel import parallel_tool, ROUTING_TOOLS, downstream_data
 from .resources import ResourceScope, check_routing_skill
-from .terminals import (TERMINAL_CONTEXT_FIELDS, is_terminal_server, is_terminal_tool,
-                        prepare_terminal_scope, terminal_binding)
+from .terminals import terminal_binding, prepare_terminal_scope, is_terminal_tool
 from .native_context import native_pairs, native_view_keys
 from .tool_history import ToolResultWindow
 from .context_policy import summary_model_id
@@ -180,12 +179,8 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if any(is_terminal_tool(tool) for tool in tools.values()):
         raise ValueError("Terminal Tools must come from the model terminal binding")
     if terminal_id:
-        async def verify_terminal_binding():
-            return await resources.authority("terminal", terminal_id)
-
         terminal_tools, terminal_prompt = await adapter.terminal_tools(
-            request, terminal_id, user if chat_terminal else owner,
-            {**extra, "__verify_terminal_binding__": verify_terminal_binding})
+            request, terminal_id, user if chat_terminal else owner, extra)
         collisions = set(terminal_tools).intersection(set(tools) | READERS | ROUTING_TOOLS)
         if collisions:
             raise ValueError("Conflicting terminal Tool name: " + ", ".join(sorted(collisions)))
@@ -321,11 +316,10 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     tools = final_metadata.get("tools")
     if not isinstance(tools, dict):
         raise ValueError("Destination inlet returned an invalid Tool registry")
-    terminal_context = {key: final_metadata[key] for key in TERMINAL_CONTEXT_FIELDS if key in final_metadata}
-    if (terminal_context != ({"machine_id": terminal_id} if terminal_id else {})
-            or any(key in draft or key in (final_metadata.get("chat_context") or {})
-                   for key in TERMINAL_CONTEXT_FIELDS)
-            or any(is_terminal_server(s) for s in final_metadata.get("tool_servers") or [])):
+    if (final_metadata.get("terminal_id") != terminal_id or draft.get("terminal_id") is not None
+            or final_metadata.get("terminal_skills")
+            or any(isinstance(s, dict) and s.get("is_terminal") is True
+                   for s in final_metadata.get("tool_servers") or [])):
         raise ValueError("Destination inlet changed protected terminal context")
     schemas = [schema.get("function") for schema in (draft.get("tools") or []) if isinstance(schema, dict)]
     terminal_found = {name for name, tool in tools.items() if isinstance(tool, dict) and is_terminal_tool(tool)}
