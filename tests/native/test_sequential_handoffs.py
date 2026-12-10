@@ -160,6 +160,9 @@ class SequentialHandoffsTest(NativeRouteFixture):
                     self.assertIn("outcome", delegate["properties"]["objective"]["description"])
                     if results:
                         self.assertIn("published evidence", systems)
+                        self.assertNotIn("objective", packet)
+                        self.assertTrue(form_data["messages"][-2]["content"].startswith("[Current handoff stage data]"))
+                        self.assertIn("Private Router decision", form_data["messages"][-1]["content"])
                         if len(results) == limit:
                             self.assertEqual(form_data["response_format"], {"type": "json_object"})
                         self.assertIn('{"decision":"finish"}', systems)

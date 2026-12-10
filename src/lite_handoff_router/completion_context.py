@@ -113,15 +113,20 @@ class CompletionContext:
         messages = self.draft["messages"]
         payload = self.draft
         packet = self.state.get("stage_packet")
-        if self.target and packet:
-            # Tools keep the original user question. For inference, make the delegated
-            # objective the current request while retaining the original text and media.
+        if packet:
+            # Keep the original question in place for Tools. Inference gets the
+            # assignment next to the question, or the evidence next to the review.
             index = next((i for i in reversed(range(len(messages) - 1))
                           if messages[i] == packet and messages[i + 1]["role"] == "user"), None)
             if index is None:
-                raise ValueError("Stage assignment is missing from the specialist context")
+                raise ValueError("Stage data is missing from the current request")
             ordered = messages.copy()
-            ordered[index], ordered[index + 1] = ordered[index + 1], ordered[index]
+            if self.target:
+                ordered[index], ordered[index + 1] = ordered[index + 1], ordered[index]
+            else:
+                evidence = ordered.pop(index)
+                review = next((i for i in range(index, len(ordered)) if ordered[i]["role"] == "system"), len(ordered))
+                ordered.insert(review, evidence)
             payload = {**self.draft, "messages": ordered}
         response = await self.adapter.complete(self.request, payload, self.user)
         if self.summary or any(message.get("role") == "tool" for message in messages[last_user(messages) + 1:]):

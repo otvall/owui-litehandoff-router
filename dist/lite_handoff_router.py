@@ -864,7 +864,7 @@ async def manifest(adapter, skill_ids, user, registry=None, *, chat_user=None, c
     return '\n'.join((ET.tostring(catalog, encoding='unicode') for catalog in catalogs))
 
 def routing_guidance():
-    return 'The server-provided list_available_skills result contains the current routing catalog. It is preloaded context; do not call list_available_skills. Keep planning private. In a routing-tool response, emit only the tool call, with no preamble. Catalog metadata does not establish that you read a routing Skill.\nWhen asked about your capabilities (for example, "что ты можешь", "что ты умеешь", or "which agents are available"), answer directly in the user\'s language and list all available agents by agent_name from the current manifest. Use descriptions to briefly explain their capabilities. Do not delegate merely to describe capabilities. Only list agents from this manifest; if none have agent_id, explicitly say that no agents are currently available.\nBefore lite_delegate, read that agent\'s complete routing profile in the current request with read_routing_profile(agent_id=...). Follow next_offset with the same agent_id until it is null. Reuse a profile already read in this request. If reading fails, report the limitation and do not delegate to that agent. Use the exact agent_id from the same entry in lite_delegate. The objective is a direct assignment for that specialist alone. Include only the action, input and result for its stage.'
+    return 'The server-provided list_available_skills result contains the current routing catalog. It is preloaded context; do not call list_available_skills. Keep planning private. In a routing-tool response, emit only the tool call, with no preamble. Work back from the requested deliverable to any missing inputs. Reuse ready material. Choose the first feasible assignment by its output. Match data sources to the subject and metric. Assign one specialist per response, even for independent sources. Wait for its published result. Catalog metadata does not establish that you read a routing Skill.\nWhen asked about your capabilities (for example, "что ты можешь", "что ты умеешь", or "which agents are available"), answer directly in the user\'s language and list all available agents by agent_name from the current manifest. Use descriptions to briefly explain their capabilities. Do not delegate merely to describe capabilities. Only list agents from this manifest; if none have agent_id, explicitly say that no agents are currently available.\nBefore lite_delegate, read that agent\'s complete routing profile in the current request with read_routing_profile(agent_id=...). Follow next_offset with the same agent_id until it is null. Reuse a profile already read in this request. If reading fails, report the limitation and do not delegate to that agent. Use the exact agent_id from the same entry in lite_delegate. The objective is a direct assignment for that specialist alone. Include only the action, input and result for its stage.'
 
 def skill_catalog_messages(state, model_id, content):
     identifiers = state.setdefault('skill_catalog_ids', {})
@@ -2750,12 +2750,17 @@ class CompletionContext:
         messages = self.draft['messages']
         payload = self.draft
         packet = self.state.get('stage_packet')
-        if self.target and packet:
+        if packet:
             index = next((i for i in reversed(range(len(messages) - 1)) if messages[i] == packet and messages[i + 1]['role'] == 'user'), None)
             if index is None:
-                raise ValueError('Stage assignment is missing from the specialist context')
+                raise ValueError('Stage data is missing from the current request')
             ordered = messages.copy()
-            ordered[index], ordered[index + 1] = (ordered[index + 1], ordered[index])
+            if self.target:
+                ordered[index], ordered[index + 1] = (ordered[index + 1], ordered[index])
+            else:
+                evidence = ordered.pop(index)
+                review = next((i for i in range(index, len(ordered)) if ordered[i]['role'] == 'system'), len(ordered))
+                ordered.insert(review, evidence)
             payload = {**self.draft, 'messages': ordered}
         response = await self.adapter.complete(self.request, payload, self.user)
         if self.summary or any((message.get('role') == 'tool' for message in messages[last_user(messages) + 1:])):
@@ -2913,12 +2918,12 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         draft['messages'].append(guidance)
         primary_systems.append(deepcopy(guidance))
     if target and state.get('stages'):
-        draft['messages'].append({'role': 'system', 'content': "Your assignment is the objective in [Current handoff stage data]. The original request provides context. Write your part of the shared answer directly to the user. A forecast ends with its numbers, explanation and recommendations. For example, if your assignment is to calculate FTP and the user also requested a conditional email, publish just the forecast and recommendation; the Router will check the threshold and handle email. A delivery ends with the tool's actual receipt or error. Only discuss a limitation that prevented your own assignment. Leave commentary on other stages and their tools to the Router. Report an uncertain outcome once and stop."})
+        draft['messages'].append({'role': 'system', 'content': "Your assignment is the objective in [Current handoff stage data]. The original request provides context. Write your part of the shared answer directly to the user. For a data assignment, publish the requested values with their scope and units. For artifact creation, use the supplied data and publish the actual accessible artifact. For delivery, use the requested finished item and recipient. A delivery ends with the tool's actual receipt or error. Only discuss a limitation that prevented your own assignment. Leave commentary on other stages and their tools to the Router. Report an uncertain outcome once and stop."})
     elif state.get('stages'):
         remaining = state['max_handoffs_per_turn'] - len(state['stages'])
         if remaining == 0 or body.get('tool_choice') == 'none':
             draft['response_format'] = {'type': 'json_object'}
-        instruction = f"""PRIVATE ROUTER CONTROL. The user already sees every specialist's published answer. Remaining specialist assignments: {remaining}. Compare the original request with the published evidence. A false condition completes that branch. A specialist's suggestion does not authorize a new action. If another requested stage is ready, read its full profile if needed and call lite_delegate alone. A forecast specialist ending its own assignment cannot cancel a requested delivery. When a delivery condition is met, assign delivery to the available specialist for the known recipient. A receipt from its tool confirms acceptance. Never retry an action with an uncertain outcome. Otherwise respond with one JSON object. For completed work or a false condition return {{"decision":"finish"}}. For missing input, an exhausted limit or an unconfirmed action return {{"decision":"blocked","message":"..."}} with the specific obstacle or a short question in the user's language. If the published answer already states the blocker and what is needed, return {{"decision":"blocked","message":""}}."""
+        instruction = f"""PRIVATE ROUTER CONTROL. The user already sees every specialist's published answer. Remaining specialist assignments: {remaining}. Compare the original request with the published evidence. A false condition completes that branch. A specialist's suggestion does not authorize a new action. Work back from the outstanding deliverable. Choose the next stage whose inputs are available. Data can enable artifact creation. Before delivery, require the finished result in the requested form, such as an accessible file for an attachment or a published link for sharing. Use the exact published values or accessible artifact from the relevant stage. Read the selected specialist's full profile if needed and call lite_delegate alone. Assign a requested delivery when its material, recipient and conditions are settled. A receipt from its tool confirms acceptance. Never retry an action with an uncertain outcome. Otherwise respond with one JSON object. When every requested outcome is fulfilled or its own condition is false, return {{"decision":"finish"}}. For missing input, an exhausted limit or an unconfirmed action return {{"decision":"blocked","message":"..."}} with the specific obstacle or a short question in the user's language. If the published answer already states the blocker and what is needed, return {{"decision":"blocked","message":""}}."""
         control_instruction = {'role': 'system', 'content': instruction}
         draft['messages'].append(control_instruction)
         primary_systems.append(deepcopy(control_instruction))
@@ -3106,15 +3111,19 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     state.pop('stage_packet', None)
     if stage_data or (stage and stage.get('objective')):
         heading = '[Current handoff stage data]'
+        payload = {'results': stage_data}
         if stage:
             heading += ' Выполни только своё поручение из поля objective. Опубликуй его результат и закончи ответ.'
-        packet = {'role': 'user', 'content': heading + '\n' + json.dumps({'results': stage_data, 'objective': stage.get('objective') if stage else None}, ensure_ascii=False)}
+            payload['objective'] = stage.get('objective')
+        else:
+            heading += ' Итоги выполненных поручений. Сверь их с исходной просьбой пользователя.'
+        packet = {'role': 'user', 'content': heading + '\n' + json.dumps(payload, ensure_ascii=False)}
         if stage_files:
             packet['files'] = stage_files
         draft['messages'].insert(last_user(draft['messages']), packet)
         state['stage_packet'] = packet
     if stages and (not target):
-        draft['messages'].append({'role': 'system', 'content': f"""Private Router decision. Use the user's original request and the published stage results. If a requested next action is authorized, ready and within the limit, use the routing tools. Otherwise output only one JSON object. For a false condition or completed request output {{"decision":"finish"}}. If an obstacle and the needed input are already visible, output {{"decision":"blocked","message":""}}. For a new obstacle or question output {{"decision":"blocked","message":"brief explanation in the user language"}}. Remaining assignments: {remaining}. With zero remaining, a requested but unsent delivery needs a blocked message explaining the limit. An unconfirmed send must never be retried."""})
+        draft['messages'].append({'role': 'system', 'content': f"""Private Router decision. Compare the user's requested end result and destination with the published stage results. A specialist completing its objective closes only that stage. If the user wants a finished item at a destination, look for evidence of both creation and placement there. When either is outstanding, use the routing tools for its next feasible prerequisite within the limit. Only published results satisfy a prerequisite. A profile read or a rejected assignment supplies no result. Respect the user's conditions. For a terminal decision return just one JSON object. When all requested outcomes are accounted for, including branches with a false condition, output {{"decision":"finish"}}. If an obstacle and the needed input are already visible, output {{"decision":"blocked","message":""}}. For a new obstacle or question output {{"decision":"blocked","message":"brief explanation in the user language"}}. Remaining assignments: {remaining}. With zero remaining, a requested but unsent delivery needs a blocked message explaining the limit. An unconfirmed send must never be retried."""})
 
     def track_files(result):
         for identifier in result_attachment_ids(result):

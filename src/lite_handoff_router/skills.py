@@ -138,6 +138,9 @@ def routing_guidance():
         "The server-provided list_available_skills result contains the current routing catalog. "
         "It is preloaded context; do not call list_available_skills. "
         "Keep planning private. In a routing-tool response, emit only the tool call, with no preamble. "
+        "Work back from the requested deliverable to any missing inputs. Reuse ready material. "
+        "Choose the first feasible assignment by its output. Match data sources to the subject and metric. "
+        "Assign one specialist per response, even for independent sources. Wait for its published result. "
         "Catalog metadata does not establish that you read a routing Skill.\n"
         'When asked about your capabilities (for example, "что ты можешь", "что ты умеешь", '
         'or "which agents are available"), answer directly in the user\'s language and list '
