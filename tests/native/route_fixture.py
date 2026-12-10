@@ -144,9 +144,12 @@ class Tools:
         results = work_results(messages)
         name, args, answer = None, {}, "PARENT_FINAL"
         if payload["model"] == self.router_llm:
-            name, args = "lite_delegate", {"agent_id": self.agent}
+            if any(str(m.get("content")).startswith("[Current handoff stage data]") for m in messages):
+                answer = '{"decision":"finish"}'
+            else:
+                name, args = "lite_delegate", {"agent_id": self.agent, "objective": "Answer the question"}
         elif payload["model"] in (self.agent, getattr(self, "other_agent", None)):
-            question = next(m["content"] for m in messages if m["role"] == "user")
+            question = next(m["content"] for m in reversed(messages) if m["role"] == "user")
             if "OVERFLOW_ASSIGNMENT" in question:
                 return JSONResponse({"error": {"message": "Agent context length exceeded"}}, status_code=400)
             if not results:

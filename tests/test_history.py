@@ -255,6 +255,7 @@ class HistoryTest(unittest.TestCase):
     def test_reopened_a_b_a_groups_work_and_returns_by_stage(self):
         messages = [{"role": "user", "content": "question"}]
         owners = {}
+        results = {}
         def exchange(name, args, result, actor):
             key = str(len(messages))
             messages.extend([{"role": "assistant", "tool_calls": [call(name, key, args)]},
@@ -263,14 +264,14 @@ class HistoryTest(unittest.TestCase):
         for stage, agent in enumerate(("a", "b", "a"), 1):
             marker = {"__lite_delegate__": "v3", "request_id": "turn", "stage": stage,
                       "agent_id": agent, "nonce": "assignment-" + str(stage)}
-            exchange("lite_delegate", {"agent_id": agent}, json.dumps(marker), {"kind": "router"})
+            exchange("lite_delegate", {"agent_id": agent, "objective": "lookup"}, json.dumps(marker), {"kind": "router"})
             actor = {"kind": "agent", "agent_id": agent}
             exchange("lookup", {}, "private-" + str(stage), actor)
             if stage < 3:
-                exchange("return_to_router", {"result": "result-" + str(stage)},
-                         json.dumps({**marker, "nonce": "return-" + str(stage)}), actor)
+                results[("turn", marker["nonce"], agent)] = "result-" + str(stage)
+                messages.append({"role": "assistant", "content": "result-" + str(stage)})
         messages.extend([{"role": "assistant", "content": "final answer"}, {"role": "user", "content": "next"}])
-        state = {"source": messages, "saved_call_ids": {"turn": owners}}
+        state = {"source": messages, "saved_call_ids": {"turn": owners}, "saved_stage_results": results}
         view = agent_projection(state, "c", set(), set())
         packets = [json.loads(view[r]["content"]) for i, n, r in completed_pairs(view)
                    if view[i]["tool_calls"][n]["function"]["name"] == HISTORICAL_AGENT_TURN]

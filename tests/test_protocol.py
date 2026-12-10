@@ -36,54 +36,25 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
 
         adapter = StageAdapter()
 
-        async def invoke(name, args, *, legacy=False):
-            observed = {**args, "task": "ignored"} if legacy else args
-            item = call(name, "id-" + str(state["generation"]), observed)
-            owner = state["active_agent"]
-            executor = {"kind": "agent", "agent_id": owner} if owner else {"kind": "router"}
-            observe_response({"choices": [{"message": {"tool_calls": [item]}}]}, state, executor)
-            result = await metadata["tools"][name]["callable"](**args)
-            body["messages"].extend([{"role": "assistant", "tool_calls": [item]},
-                                     {"role": "tool", "tool_call_id": item["id"], "content": result}])
-
         with patch.object(lite_handoff_router, "OWUIAdapter", return_value=adapter):
-            await pipe.pipe(body, request, {"id": "u"}, metadata)
-            self.assertNotIn("return_to_router", metadata["tools"])
-            schema = metadata["tools"]["lite_delegate"]["spec"]["parameters"]["properties"]
-            self.assertEqual(set(schema), {"agent_id", "mode", "objective"})
-            with self.assertRaisesRegex(ValueError, "objective"):
-                await invoke("lite_delegate", {"agent_id": "a", "mode": "intermediate", "objective": " "})
-            await invoke("lite_delegate", {"agent_id": "a", "mode": "intermediate", "objective": "find sales"})
-            await pipe.pipe(body, request, {"id": "u"}, metadata)
-            self.assertEqual(state["active_agent"], "a")
-            self.assertNotIn("lite_delegate", metadata["tools"])
-            self.assertIn("return_to_router", metadata["tools"])
-            with self.assertRaisesRegex(ValueError, "nonempty"):
-                await invoke("return_to_router", {"result": ""})
-            await invoke("return_to_router", {"result": "sales = 731"})
-            await pipe.pipe(body, request, {"id": "u"}, metadata)
-            self.assertIsNone(state["active_agent"])
-            self.assertNotIn("return_to_router", metadata["tools"])
-            stale = metadata["tools"]["base_helper"]["callable"]
-            state["max_handoffs_per_turn"] = 2
-            await invoke("lite_delegate", {"agent_id": "a", "mode": "intermediate", "objective": "verify"})
-            await pipe.pipe(body, request, {"id": "u"}, metadata)
-            with self.assertRaisesRegex(ValueError, "Stale stage"):
-                await stale()
-            await invoke("return_to_router", {"result": "confirmed 731"})
-            await pipe.pipe(body, request, {"id": "u"}, metadata)
-            self.assertIsNone(state["active_agent"])
-            with self.assertRaisesRegex(ValueError, "limit"):
-                await invoke("lite_delegate", {"agent_id": "b"})
-            self.assertEqual(len(state["stages"]), 2)
-            state["max_handoffs_per_turn"] = 5
-            await invoke("lite_delegate", {"agent_id": "b"}, legacy=True)
-            await pipe.pipe(body, request, {"id": "u"}, metadata)
-            self.assertEqual(state["active_agent"], "b")
-            self.assertNotIn("return_to_router", metadata["tools"])
-            self.assertNotIn("lite_delegate", metadata["tools"])
-            self.assertEqual(len(state["stages"]), 3)
-            self.assertIn("sales = 731", str(adapter.calls[-1]))
+            for limit in (1, 5):
+                state["max_handoffs_per_turn"] = limit
+                await pipe.pipe(body, request, {"id": "u"}, metadata)
+                tool = metadata["tools"]["lite_delegate"]
+                schema = tool["spec"]["parameters"]
+                self.assertEqual(set(schema["properties"]), {"agent_id", "objective"})
+                self.assertEqual(schema["required"], ["agent_id", "objective"])
+                with self.assertRaises(TypeError):
+                    await tool["callable"](agent_id="a")
+                for extras in ({"objective": " "}, {"objective": "work", "task": "old"},
+                               {"objective": "work", "mode": "final"}):
+                    args = {"agent_id": "a", **extras}
+                    item = call("lite_delegate", "d", args)
+                    observe_response({"choices": [{"message": {"tool_calls": [item]}}]}, state, {"kind": "router"})
+                    with self.assertRaises(ValueError):
+                        await tool["callable"](agent_id="a", objective=args["objective"])
+                self.assertFalse(state["stages"])
+                self.assertNotIn("return_to_router", metadata["tools"])
 
     def test_stage_retries_bind_to_the_same_generation_and_receipt(self):
         state = {"request_id": "turn", "active_agent": None, "generation": 2, "user_boundary": 0}
@@ -172,18 +143,18 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         body = {"model": "router", "messages": []}
         state = begin(request, body, metadata, "u", self.state["registry"], [], [], [])
         tool = delegate_tool(Directory(), request, self.user, metadata, state)
-        observe_response({"choices": [{"message": {"tool_calls": [call("lite_delegate", "d0", {"agent_id": "route-a"})]}}]},
+        observe_response({"choices": [{"message": {"tool_calls": [call("lite_delegate", "d0", {"agent_id": "route-a", "objective": "forecast"})]}}]},
                          state, {"kind": "router"})
         with self.assertRaisesRegex(ValueError, "exact Workspace Model ID"):
-            await tool["callable"](agent_id="route-a")
+            await tool["callable"](agent_id="route-a", objective="forecast")
         self.assertNotIn("transition", state)
-        observe_response({"choices": [{"message": {"tool_calls": [call("lite_delegate", "d1", {"agent_id": "a"})]}}]},
+        observe_response({"choices": [{"message": {"tool_calls": [call("lite_delegate", "d1", {"agent_id": "a", "objective": "forecast"})]}}]},
                          state, {"kind": "router"})
-        result = json.loads(await tool["callable"](agent_id="a"))
+        result = json.loads(await tool["callable"](agent_id="a", objective="forecast"))
         self.assertEqual(result, state["transition"]["receipt"])
         begin(request, body, {"message_id": "second"}, "u", state["registry"], [], [], [])
         with self.assertRaisesRegex(ValueError, "stale"):
-            await tool["callable"](agent_id="a")
+            await tool["callable"](agent_id="a", objective="forecast")
 
     async def test_rejects_competing_and_mixed_generations_and_rechecks_access(self):
         request = SimpleNamespace(scope={}, app=self.request.app)
@@ -192,25 +163,25 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         state = begin(request, {"model": "router", "messages": []}, metadata, "u",
                       self.state["registry"], [], [], [])
         invoke = delegate_tool(adapter, request, self.user, metadata, state)["callable"]
-        first = call("lite_delegate", "d", {"agent_id": "a"})
-        for other in (call("lite_delegate", "other", {"agent_id": "a"}),
-                      call("lite_delegate", "other", {"agent_id": "b"}),
+        first = call("lite_delegate", "d", {"agent_id": "a", "objective": "forecast"})
+        for other in (call("lite_delegate", "other", {"agent_id": "a", "objective": "forecast"}),
+                      call("lite_delegate", "other", {"agent_id": "b", "objective": "forecast"}),
                       call("view_skill", "s", {"id": "route-a"})):
             observe_response({"choices": [{"message": {"tool_calls": [first, other]}}]}, state, {"kind": "router"})
             with self.assertRaisesRegex(ValueError, "only Tool call"):
-                await invoke(agent_id="a")
+                await invoke(agent_id="a", objective="forecast")
         observe_response({"choices": [{"message": {"tool_calls": [first]}}]}, state, {"kind": "router"})
         with patch.object(adapter, "model", side_effect=PermissionError("revoked")), self.assertRaises(PermissionError):
-            await invoke(agent_id="a")
+            await invoke(agent_id="a", objective="forecast")
         self.assertNotIn("transition", state)
 
     async def test_compact_receipt_survives_native_truncation_only_for_observed_call(self):
         request = SimpleNamespace(scope={}, app=self.request.app)
         metadata = {}
         state = begin(request, {"model": "router", "messages": []}, metadata, "u", self.state["registry"], [], [], [])
-        observed = call("lite_delegate", "server-call", {"agent_id": "a"})
+        observed = call("lite_delegate", "server-call", {"agent_id": "a", "objective": "forecast"})
         observe_response({"choices": [{"message": {"tool_calls": [observed]}}]}, state, {"kind": "router"})
-        receipt = await delegate_tool(Directory(), request, self.user, metadata, state)["callable"](agent_id="a")
+        receipt = await delegate_tool(Directory(), request, self.user, metadata, state)["callable"](agent_id="a", objective="forecast")
         self.assertNotIn("router_calls", json.loads(receipt))
         text = f"{receipt[:4]}\n\n[Truncated: {len(receipt)} characters, limit 4]"
         messages = [{"role": "assistant", "tool_calls": [observed]},

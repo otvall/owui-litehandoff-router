@@ -25,8 +25,6 @@ async def prepare_execution(adapter, request, body, user, metadata, state, event
         draft, tools = await prepare_model(adapter, request, body, user, metadata_draft(metadata), state,
                                            state["router_llm"], events, target=target)
         if final_instruction is not None:
-            if target and state.get("stages") and state["stages"][-1]["mode"] == "intermediate":
-                raise ValueError("Лимит итераций OWUI исчерпан до возврата промежуточного результата.")
             draft["tool_choice"] = "none"
             draft["messages"].append(final_instruction)
         completion = CompletionContext(adapter, request, user, state, draft, target, emitter=events["__event_emitter__"])

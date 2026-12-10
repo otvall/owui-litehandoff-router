@@ -13,6 +13,7 @@ from lite_handoff_router.runtime import begin
 
 class NativeDelegateArgumentsTest(unittest.IsolatedAsyncioTestCase):
     async def invoke(self, arguments, *, extra_call=False, observed_agent=None):
+        arguments = {"objective": "forecast", **arguments}
         from open_webui.utils.middleware import execute_tool_call
 
         user = SimpleNamespace(id="execution-user")
@@ -44,16 +45,20 @@ class NativeDelegateArgumentsTest(unittest.IsolatedAsyncioTestCase):
         params, result, *_ = await execute_tool_call(body, metadata, None, native_call)
         return params, result, state, body, call, tool
 
-    async def test_native_filter_ignores_extra_task_and_handoff_uses_original_chat(self):
+    async def test_native_filter_rejects_extra_task_and_handoff_uses_original_chat(self):
         for extras in ({}, {"task": "Invented replacement task"}, {"task": {"nested": "ignored"}}):
             with self.subTest(extras=extras):
                 params, result, state, body, call, _ = await self.invoke({"agent_id": "a", **extras})
-                self.assertEqual(params, {"agent_id": "a"})
+                if extras:
+                    self.assertIn("arguments", result["error"])
+                    self.assertNotIn("transition", state)
+                    continue
+                self.assertEqual(params, {"agent_id": "a", "objective": "forecast"})
                 self.assertIsInstance(result, str, result)
                 marker = json.loads(result)
                 self.assertEqual(marker["agent_id"], "a")
                 self.assertEqual(state["source"], body["messages"])
-                self.assertEqual(state["audit"][0]["arguments"], {"agent_id": "a", **extras})
+                self.assertEqual(state["audit"][0]["arguments"], {"agent_id": "a", "objective": "forecast", **extras})
                 messages = body["messages"] + [
                     {"role": "assistant", "tool_calls": [call]},
                     {"role": "tool", "tool_call_id": call["id"], "content": result},
@@ -77,6 +82,6 @@ class NativeDelegateArgumentsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("transition", state)
 
     async def test_extra_task_cannot_bypass_agent_registry(self):
-        _, result, state, *_ = await self.invoke({"agent_id": "unlisted", "task": "ignored"})
+        _, result, state, *_ = await self.invoke({"agent_id": "unlisted"})
         self.assertIn("exact Workspace Model ID", result["error"])
         self.assertNotIn("transition", state)

@@ -3,13 +3,13 @@
 import inspect
 
 
-async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None):
+async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None, on_result=None):
     function = tool["callable"]
     original = getattr(function, "__function__", function)
     extra = getattr(function, "__extra_params__", None)
     signature = inspect.signature(original)
     pinned = {key: value for key, value in (pinned or {}).items() if key in signature.parameters}
-    if (check is None and resolve is None and not pinned
+    if (check is None and resolve is None and not pinned and on_result is None
             and (messages is None or "__messages__" not in signature.parameters)):
         return tool
 
@@ -25,7 +25,11 @@ async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, re
             overrides = await resolve(arguments)
             kwargs.update({key: value for key, value in overrides.items() if key in signature.parameters})
         result = original(*args, **kwargs)
-        return await result if inspect.isawaitable(result) else result
+        if inspect.isawaitable(result):
+            result = await result
+        if on_result:
+            on_result(result)
+        return result
 
     protected.__name__ = getattr(original, "__name__", "tool")
     protected.__signature__ = signature

@@ -192,12 +192,12 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
             response = await chat.generate_chat_completion(request, body, user)
             await middleware.process_chat_response(response, ctx)
 
-        self.assertEqual([p["model"] for p in seen], ["router-llm", "router-llm", agent_id, agent_id, agent_id], events)
-        self.assertEqual([p["temperature"] for p in seen], [0.8, 0.8, 0.2, 0.15, 0.15])
-        self.assertEqual([p["top_p"] for p in seen], [0.9, 0.9, 0.6, 0.6, 0.6])
-        self.assertEqual([p["top_k"] for p in seen], [17, 17, 3, 3, 3])
-        self.assertEqual([p["seed"] for p in seen], [123, 123, 321, 321, 321])
-        for payload in seen[2:]:
+        self.assertEqual([p["model"] for p in seen], ["router-llm", "router-llm", agent_id, agent_id, agent_id, "router-llm"], events)
+        self.assertEqual([p["temperature"] for p in seen], [0.8, 0.8, 0.2, 0.15, 0.15, 0.8])
+        self.assertEqual([p["top_p"] for p in seen], [0.9, 0.9, 0.6, 0.6, 0.6, 0.9])
+        self.assertEqual([p["top_k"] for p in seen], [17, 17, 3, 3, 3, 17])
+        self.assertEqual([p["seed"] for p in seen], [123, 123, 321, 321, 321, 123])
+        for payload in seen[2:-1]:
             self.assertNotIn("ROUTING_PROSE", str(payload["messages"]))
             systems = [m["content"] for m in payload["messages"] if m["role"] == "system"]
             self.assertEqual(len(systems), 1)
@@ -214,10 +214,10 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("T42", system)
             self.assertNotIn("router_only", payload)
             self.assertTrue(payload["agent_only"])
-        self.assertIn("AGENT_PROMPT_UPDATED", str(seen[-1]["messages"]))
-        self.assertIn("Image file read successfully", str(seen[-1]["messages"]))
-        self.assertNotIn("hidden by history limit", str(seen[-1]["messages"]))
-        self.assertIn("TOOL_RESULT_42:" + user.id, str(seen[-1]["messages"]))
+        self.assertIn("AGENT_PROMPT_UPDATED", str(seen[-2]["messages"]))
+        self.assertIn("Image file read successfully", str(seen[-2]["messages"]))
+        self.assertNotIn("hidden by history limit", str(seen[-2]["messages"]))
+        self.assertIn("TOOL_RESULT_42:" + user.id, str(seen[-2]["messages"]))
         for payload in seen[:2]:
             self.assertEqual(sum(m["role"] == "system" for m in payload["messages"]), 1)
             self.assertNotIn(pipe_source.AGENT_HISTORY_PROMPT, payload["messages"][0]["content"])
@@ -227,7 +227,7 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("<agent_id>" + agent_id + "</agent_id>", catalog)
             self.assertIn("<available_skills>", catalog)
             self.assertIn("<id>" + chat_skill_id + "</id>", catalog)
-        self.assertTrue(all(chat_skill_id not in str(p["messages"]) for p in seen[2:]))
+        self.assertTrue(all(chat_skill_id not in str(p["messages"]) for p in seen[2:-1]))
         self.assertEqual(app.state.MODELS[agent_id]["info"]["params"]["temperature"], 0.2)
         finals = [event["data"] for event in events if event.get("type") == "chat:completion" and event.get("data", {}).get("done")]
         self.assertTrue(finals, events)
@@ -247,7 +247,7 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(marker["request_id"], request.scope["lite_handoff_router"]["request_id"])
         self.assertEqual(metadata["chat_id"], "local:" + suffix)
         self.assertEqual(metadata["message_id"], "answer-" + suffix)
-        self.assertEqual(request.scope["lite_handoff_router"]["active_agent"], agent_id)
+        self.assertIsNone(request.scope["lite_handoff_router"]["active_agent"])
         statuses = [event["data"]["description"] for event in events
                     if event.get("type") == "status" and event.get("data", {}).get("action") == "handoff"]
         self.assertEqual(statuses, ["Передача: " + agent_id])
@@ -269,7 +269,7 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
         history_index, = [i for i, m in enumerate(__messages__)
                           if isinstance(m.get("content"), str) and m["content"].startswith("[Conversation history]")]
         assert __messages__[history_index]["role"] == "user"
-        assert __messages__[history_index + 1]["content"] == "profile b question"
+        assert __messages__[history_index + 2]["content"] == "profile b question"
         assert all(m["role"] != "tool" for m in __messages__)
         assert "[Tool result withheld from other agents]" in str(__messages__)
         return "B_PRIVATE_RESULT_42"
@@ -324,16 +324,17 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
             return next_request, next_ctx, seen[start:], events[event_start:]
 
         b_request, b_ctx, b_seen, b_events = await next_turn("profile b question")
-        self.assertEqual([p["model"] for p in b_seen], ["router-llm", "router-llm", b_id, b_id], b_events)
-        self.assertEqual([p["temperature"] for p in b_seen], [0.8, 0.8, 0.4, 0.4])
-        self.assertEqual(b_request.scope["lite_handoff_router"]["active_agent"], b_id)
-        for payload in b_seen[2:]:
+        self.assertEqual([p["model"] for p in b_seen], ["router-llm", "router-llm", b_id, b_id, "router-llm"], b_events)
+        self.assertEqual([p["temperature"] for p in b_seen], [0.8, 0.8, 0.4, 0.4, 0.8])
+        self.assertIsNone(b_request.scope["lite_handoff_router"]["active_agent"])
+        for payload in b_seen[2:-1]:
             messages = payload["messages"]
             history_index, = [i for i, message in enumerate(messages)
                               if isinstance(message.get("content"), str)
                               and message["content"].startswith("[Conversation history]\n")]
             self.assertEqual(messages[history_index]["role"], "user")
-            self.assertEqual(messages[history_index + 1]["content"], "profile b question")
+            self.assertIn("[Current handoff stage data]", messages[history_index + 1]["content"])
+            self.assertEqual(messages[history_index + 2]["content"], "profile b question")
             self.assertFalse(any(call["function"]["name"] == "historical_agent_turn"
                                  for message in payload["messages"] for call in message.get("tool_calls", ())))
             self.assertNotIn("historical_agent_turn", str(payload["tools"]))
@@ -386,7 +387,7 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("FILTER_PROMPT", str(filter_events))
 
         _, budget_ctx, budget_seen, budget_events = await next_turn("profile a budget continuation")
-        self.assertEqual([p["model"] for p in budget_seen], ["router-llm", "router-llm", agent_id, agent_id, agent_id],
+        self.assertEqual([p["model"] for p in budget_seen], ["router-llm", "router-llm", agent_id, agent_id, agent_id, "router-llm"],
                          budget_events)
         self.assertIn("сокращены результаты инструментов", str(budget_events))
         shortened = next(m["content"] for m in budget_seen[3]["messages"]

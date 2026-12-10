@@ -37,17 +37,20 @@ class SequentialHandoffsTest(NativeRouteFixture):
                 results = json.loads(packet.split("\n", 1)[1])["results"] if packet else []
                 seen.append((model, form_data["metadata"]["chat_id"], form_data["metadata"]["message_id"]))
                 if model == self.router_llm:
-                    name = "lite_delegate"
-                    args = ({"agent_id": destinations[results[0]["result"]]} if results else
-                            {"agent_id": self.agent, "mode": "intermediate", "objective": "Retrieve the series"})
+                    if len(results) == 2:
+                        text = '{"decision":"finish"}'
+                    else:
+                        name = "lite_delegate"
+                        args = ({"agent_id": destinations[results[0]["result"]], "objective": "Publish the result"}
+                                if results else {"agent_id": self.agent, "objective": "Retrieve the series"})
                 elif model == self.agent:
-                    text = "INTERNAL_STAGE_PROSE"
+                    text = ""
                     lookup = next((m["content"] for m in messages if m["role"] == "tool"
                                    and m.get("content") in destinations), None)
                     if lookup is None:
                         name = "agent_lookup"
                     else:
-                        name, args = "return_to_router", {"result": lookup}
+                        text = lookup
                 else:
                     self.assertEqual(model, destination)
                     self.assertEqual(results[0]["result"], value)
@@ -71,18 +74,18 @@ class SequentialHandoffsTest(NativeRouteFixture):
                 ctx = await self.run_loop(self.request, body, self.user, metadata)
             output = ctx["assistant_message"]["output"]
             self.assertEqual([model for model, _, _ in seen],
-                             [self.router_llm, self.agent, self.agent, self.router_llm, destination], output)
+                             [self.router_llm, self.agent, self.agent, self.router_llm, destination, self.router_llm], output)
             self.assertEqual({(cid, mid) for _, cid, mid in seen}, {(metadata["chat_id"], metadata["message_id"])})
             self.assertIn("FINAL " + value, str(output))
-            self.assertNotIn("INTERNAL_STAGE_PROSE", str(output))
+            self.assertNotIn('{"decision":"finish"}', str(output))
 
             ids = [item["call_id"] for item in output if item["type"] == "function_call"]
-            self.assertEqual(len(ids), 4)
-            self.assertEqual(len(set(ids)), 4)
+            self.assertEqual(len(ids), 3)
+            self.assertEqual(len(set(ids)), 3)
             self.assertEqual(ids[0], "provider-repeated")
             trace = self.request.scope["lite_handoff_router"]["routing_trace"]
-            self.assertEqual([trace["call_ids"][key]["provider_id"] for key in ids], ["provider-repeated"] * 4)
-            self.assertEqual([trace["call_ids"][key]["stage"] for key in ids], [0, 1, 1, 1])
+            self.assertEqual([trace["call_ids"][key]["provider_id"] for key in ids], ["provider-repeated"] * 3)
+            self.assertEqual([trace["call_ids"][key]["stage"] for key in ids], [0, 1, 1])
 
             from copy import deepcopy
             from open_webui.models.chats import ChatForm, Chats
@@ -100,9 +103,149 @@ class SequentialHandoffsTest(NativeRouteFixture):
             await Chats.insert_new_chat(cid, self.user.id, ChatForm(chat={"history": {
                 "currentId": mid, "messages": {mid: {"id": mid, "role": "assistant", "content": "",
                                                      "done": False, "output": pending}}}}))
-            resolution = await resolve_tool_call_output(cid, mid, ResolveToolCallForm(
-                call_id=ids[-1], action="approve"), self.user)
-            self.assertEqual(resolution["resume"], "tools")
+            import asyncio
+            from fastapi import HTTPException
+            form = ResolveToolCallForm(call_id=ids[-1], action="approve")
+            attempts = await asyncio.gather(*(resolve_tool_call_output(cid, mid, form, self.user)
+                                              for _ in range(2)), return_exceptions=True)
+            self.assertEqual([r["resume"] for r in attempts if isinstance(r, dict)], ["tools"])
+            self.assertEqual([r.status_code for r in attempts if isinstance(r, HTTPException)], [409])
+
+    async def test_forecast_and_mail_share_one_visible_answer(self):
+        from fastapi.responses import StreamingResponse
+        from open_webui.models.models import ModelForm, Models
+        from open_webui.models.tools import Tools, ToolForm
+        from open_webui.utils import chat
+        from open_webui.utils.plugin import load_tool_module_by_id, set_tool_module_in_cache
+        from open_webui.utils.tools import get_tool_specs
+
+        tool_id = "mail_" + uuid4().hex[:8]
+        source = """class Tools:
+    async def send_test_mail(self, body: str, __request__) -> str:
+        __request__.app.state.sent.append(body)
+        return 'mail accepted'
+"""
+        module, _, code = await load_tool_module_by_id(tool_id, source)
+        await Tools.insert_new_tool(self.user.id, ToolForm(id=tool_id, name=tool_id, content=source, meta={}),
+                                    get_tool_specs(module), module=module)
+        set_tool_module_in_cache(self.request, tool_id, source, module, code)
+        mailbox = "mail-" + uuid4().hex[:8]
+        row = await Models.insert_new_model(ModelForm(id=mailbox, name=mailbox, base_model_id=self.agent_base,
+            params={}, meta={"toolIds": [tool_id]}), self.user.id)
+        self.app.state.MODELS[mailbox] = {"id": mailbox, "owned_by": "openai", "info": row.model_dump()}
+        self.preparation_source.AGENTS[mailbox] = self.route
+        for limit, send in ((5, True), (5, False), (1, True), (1, False)):
+            self.app.state.sent = []
+            self.preparation.valves.max_handoffs_per_turn = limit
+            question = "forecast then email" if send else "forecast only"
+            body, metadata = await self.parent(question)
+            owners = []
+
+            async def provider(request, form_data, user):
+                owner = form_data["model"]
+                owners.append(owner)
+                packet = next((json.loads(m["content"].split("\n", 1)[1]) for m in form_data["messages"]
+                               if str(m.get("content")).startswith("[Current handoff stage data]")), {})
+                results = packet.get("results", [])
+                text = ""
+                name = None
+                if owner == self.router_llm:
+                    if not results:
+                        name, args = "lite_delegate", {"agent_id": self.agent, "objective": "forecast"}
+                    elif send and len(results) == 1 and limit > 1:
+                        name, args = "lite_delegate", {"agent_id": mailbox, "objective": "send forecast"}
+                    elif send and limit == 1:
+                        text = '{"decision":"blocked","message":"mail outstanding: limit reached"}'
+                    else:
+                        text = '{"decision":"finish"}'
+                elif owner == self.agent:
+                    text = "forecast marker 731"
+                elif not self.app.state.sent:
+                    self.assertEqual(results[0]["result"], "forecast marker 731")
+                    self.assertEqual(str(form_data["messages"]).count("forecast marker 731"), 1)
+                    name, args = "send_test_mail", {"body": results[0]["result"]}
+                else:
+                    text = "mail accepted"
+                delta = {"content": text}
+                if name:
+                    delta["tool_calls"] = [{"id": uuid4().hex, "index": 0, "type": "function",
+                                            "function": {"name": name, "arguments": json.dumps(args)}}]
+                async def stream():
+                    yield "data: " + json.dumps({"choices": [{"index": 0, "delta": delta,
+                                                       "finish_reason": "tool_calls" if name else "stop"}]}) + "\n\n"
+                    yield "data: [DONE]\n\n"
+                return StreamingResponse(stream(), media_type="text/event-stream")
+
+            with patch.object(chat, "generate_openai_chat_completion", provider):
+                ctx = await self.run_loop(self.request, body, self.user, metadata)
+            output = ctx["assistant_message"]["output"]
+            public = "".join(p.get("text", "") for item in output if item["type"] == "message"
+                             for p in item["content"])
+            self.assertEqual(public.count("forecast marker 731"), 1)
+            self.assertNotIn("decision", public)
+            self.assertEqual(self.app.state.sent, ["forecast marker 731"] if send and limit > 1 else [])
+            self.assertEqual("limit reached" in public, send and limit == 1)
+            self.assertEqual(owners[-1], self.router_llm)
+            self.assertEqual(self.request.scope["lite_handoff_router"]["phase"], "finished")
+
+    async def test_exact_table_and_file_survive_review_and_reselection(self):
+        from fastapi.responses import StreamingResponse
+        from open_webui.utils import chat
+        from open_webui.models.models import ModelForm, Models
+
+        second = "second-" + uuid4().hex[:8]
+        row = await Models.insert_new_model(ModelForm(id=second, name=second, base_model_id=self.agent_base,
+            params={}, meta={}), self.user.id)
+        self.app.state.MODELS[second] = {"id": second, "owned_by": "openai", "info": row.model_dump()}
+        self.preparation_source.AGENTS[second] = self.route
+        self.preparation.valves.tool_result_history_limit = 0
+        self.preparation.valves.max_handoffs_per_turn = 5
+        table = "| FTP | Reserve |\n|---|---|\n| 731 | 12 |"
+        report = table + "\n[Source](/api/v1/files/" + self.file_id + "/content)"
+        for overflow_at in (None, "review", "recipient"):
+            body, meta = await self.parent("Calculate, check and publish.")
+            state = self.request.scope["lite_handoff_router"]
+            actors = []
+            async def provider(request, form_data, user):
+                owner = form_data["model"]
+                actors.append(owner)
+                packet = next((json.loads(m["content"].split("\n", 1)[1]) for m in form_data["messages"]
+                               if str(m.get("content")).startswith("[Current handoff stage data]")), {})
+                results = packet.get("results", [])
+                if results:
+                    self.assertEqual(results[0]["result"], report)
+                    self.assertEqual(results[0]["file_ids"], [self.file_id])
+                    self.assertEqual(str(form_data["messages"]).count("| 731 | 12 |"), 1)
+                call = None
+                if owner == self.router_llm and len(results) < 3:
+                    destination = (self.agent, second, self.agent)[len(results)]
+                    call = {"index": 0, "type": "function", "id": "reused", "function": {
+                        "name": "lite_delegate", "arguments": json.dumps({"agent_id": destination, "objective": "check"})}}
+                    if overflow_at == "recipient" and results:
+                        state["context_policy"]["context_window_tokens"] = 2050
+                elif owner == self.router_llm:
+                    text = '{"decision":"finish"}'
+                elif not results:
+                    text = report
+                    if overflow_at == "review":
+                        state["context_policy"]["context_window_tokens"] = 2050
+                else:
+                    text = "Reviewed " + str(len(results))
+                delta = {"tool_calls": [call]} if call else {"content": text}
+                async def stream():
+                    yield "data: " + json.dumps({"choices": [{"index": 0, "delta": delta,
+                        "finish_reason": "tool_calls" if call else "stop"}]}) + "\n\n"
+                return StreamingResponse(stream(), media_type="text/event-stream")
+            with patch.object(chat, "generate_openai_chat_completion", provider):
+                ctx = await self.run_loop(self.request, body, self.user, meta)
+            route = [self.router_llm, self.agent, self.router_llm, second, self.router_llm, self.agent, self.router_llm]
+            count = {"review": 2, "recipient": 3}.get(overflow_at, len(route))
+            self.assertEqual(actors, route[:count], str(self.events)[-1800:])
+            self.assertIn(table, str(ctx["assistant_message"]["output"]).replace("\\n", "\n"))
+            if overflow_at:
+                self.assertIn("бюджет", str(self.events))
+            else:
+                self.assertEqual(state["phase"], "finished")
 
     async def test_checkpoint_retains_previous_work_and_native_stop_blocks_late_approval(self):
         from copy import deepcopy
@@ -125,7 +268,7 @@ class SequentialHandoffsTest(NativeRouteFixture):
         calls = [{"id": key, "generation": gen, "executor": executor, "arguments": {}, "name": name}
                  for key, gen, name in (("old", 2, "lookup"), ("pending", 3, "check"))]
         state["audit"] = calls
-        state["stages"] = [{"stage": 1, "agent_id": self.agent, "mode": "intermediate",
+        state["stages"] = [{"stage": 1, "agent_id": self.agent, "objective": "lookup",
                             "assignment": {"generation": 1, "call_id": "delegate", "receipt": {}}}]
         trace = state["routing_trace"]
         trace.update(active_agent=self.agent, stages=state["stages"], limit=5,

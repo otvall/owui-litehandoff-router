@@ -10,7 +10,7 @@ from .skills import (READERS, SKILL_CATALOG, manifest, prepare_skill_scope, scop
 from .capabilities import load_capabilities
 from .binding import bind_tool_context
 from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, router_projection, agent_projection, current_profile_reads
-from .protocol import delegate_tool, last_user, result_attachment_ids, return_tool
+from .protocol import delegate_tool, last_user, result_attachment_ids
 from .resources import ResourceScope, check_routing_skill
 from .terminals import (TERMINAL_CONTEXT_FIELDS, is_terminal_server, is_terminal_tool,
                         prepare_terminal_scope, terminal_binding)
@@ -155,23 +155,37 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         catalog_context = skill_catalog_messages(state, model["id"], catalog)
         if not target:
             guidance = {"role": "system", "content": routing_guidance()}
-            if state.get("max_handoffs_per_turn", 1) > 1:
-                remaining = state["max_handoffs_per_turn"] - len(state.get("stages", ()))
-                guidance["content"] += (
-                    f" Remaining assignments this turn: {remaining}. Use an intermediate assignment only "
-                    "when the next decision depends on its result. After return, inspect the stage data. "
-                    "Answer directly when sufficient, otherwise read the selected profile before assigning.")
             draft["messages"].insert(0, guidance)
             primary_systems.append(deepcopy(guidance))
     elif not target:
         guidance = {"role": "system", "content": "Skill reading and agent delegation are disabled for this model."}
         draft["messages"].append(guidance)
         primary_systems.append(deepcopy(guidance))
+    if state.get("stages"):
+        if target:
+            instruction = ("Execute only your assigned objective from the current stage data. Use your own "
+                           "tools to verify the result. Publish your answer directly to the user. "
+                           "Other parts of the original request are handled by the Router.")
+        else:
+            remaining = state["max_handoffs_per_turn"] - len(state["stages"])
+            if remaining == 0 or body.get("tool_choice") == "none":
+                draft["response_format"] = {"type": "json_object"}
+            instruction = (
+                "PRIVATE ROUTER CONTROL. The user has already seen each published stage result. "
+                f"Remaining specialist assignments: {remaining}. Check the original request. "
+                "For another necessary assignment, read its profile if needed and call lite_delegate "
+                "with agent_id and objective. Otherwise output exactly one JSON object, no Markdown. "
+                'All parts completed: {"decision":"finish"}. A required step cannot be done: '
+                '{"decision":"blocked","message":"brief reason in the user language"}.')
+        control_instruction = {"role": "system", "content": instruction}
+        draft["messages"].append(control_instruction)
+        if not target:
+            primary_systems.append(deepcopy(control_instruction))
     stage_data = []
     stage_files = []
     for prior in state.get("stages", ()):
-        if prior.get("returned"):
-            result = prior["returned"]["arguments"]
+        if prior.get("result"):
+            result = prior["result"]
             stage_data.append({"agent_id": prior["agent_id"], "stage": prior["stage"],
                                "objective": prior["objective"], **result})
             for file_id in result.get("file_ids", []):
@@ -228,16 +242,9 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         for name in ROUTING_TOOLS:
             tools.pop(name, None)
     stages = state.get("stages", [])
-    staged = state.get("max_handoffs_per_turn", 1) > 1
     stage = stages[-1] if stages and target else None
-    if staged:
-        if "return_to_router" in tools:
-            raise ValueError("Reserved stage Tool collision: return_to_router")
-        if stage and stage["mode"] == "intermediate":
-            tools["return_to_router"] = return_tool(adapter, request, user, metadata, state, stage)
-            draft["messages"].append({"role": "system", "content":
-                "You are the intermediate agent. Use your own tools for the stage objective. "
-                "Complete the stage by calling return_to_router alone with the exact result."})
+    if "return_to_router" in tools:
+        raise ValueError("Reserved stage Tool collision: return_to_router")
     if skill_ids:
         builtins = await adapter.builtins(request, model, {
             **extra, "__user__": owner.model_dump(), "__skill_ids__": skill_ids})
@@ -286,7 +293,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if collisions:
         raise ValueError("Reserved Tool collision: " + ", ".join(sorted(collisions)))
     draft["tools"] = [{"type": "function", "function": tool["spec"]} for tool in tools.values()]
-    stage_names = {"return_to_router"} if staged else set()
+    stage_names = {"return_to_router"}
     protected = {name: (tool["callable"], deepcopy(tool["spec"]), tool.get("tool_id"), tool.get("type"))
                  for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names | {ROUTING_PROFILE_READER} | stage_names}
     metadata["tools"] = tools
@@ -381,6 +388,19 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             packet["files"] = stage_files
         draft["messages"].insert(last_user(draft["messages"]), packet)
         state["stage_packet"] = packet
+    if stages and not target:
+        draft["messages"].append({"role": "system", "content": (
+            "This is the private Router decision after the specialist. Compare every requested "
+            "outcome with the published evidence. A completed forecast is not a sent email. If a "
+            "specialist says another action remains, use a separate native tool call to assign "
+            "that action to an eligible specialist when available. If no calls are needed, "
+            'return only valid JSON: {"decision":"finish"} or '
+            '{"decision":"blocked","message":"specific outstanding action and reason"}.')})
+    def track_files(result):
+        for identifier in result_attachment_ids(result):
+            if identifier not in stage["file_ids"]:
+                stage["file_ids"].append(identifier)
+
     for name, tool in list(tools.items()):
         if not isinstance(tool, dict) or (tool.get("spec") or {}).get("name") != name:
             raise ValueError("Tool schema name does not match its registry key: " + name)
@@ -397,36 +417,20 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
                 await resources.tool(identifier)
         pinned_context = ({"__metadata__": {k: v for k, v in final_metadata.items() if k != "initial_output"}}
                           if (state.get("native_context") or {}).get("records") else None)
-        if staged or state.get("verified_approval"):
+        if stages or state.get("verified_approval") or (target is None and "active_agent" in state):
             access_check = check
             stage_count = len(stages)
 
             async def check(arguments, access_check=access_check):
                 if (state["active_agent"] != target or len(state.get("stages", ())) != stage_count
-                        or state.get("stopped")):
+                        or state.get("stopped") or state.get("phase") == "finished"):
                     raise ValueError("Stale stage Tool")
                 if state.get("verified_approval"):
                     await adapter.check_resumed_turn(state)
                 if access_check:
                     await access_check(arguments)
 
-        tools[name] = await bind_tool_context(adapter, tool, draft["messages"], check=check, pinned=pinned_context)
-        if staged and stage and stage["mode"] == "intermediate" and name != "return_to_router":
-            bound = tools[name]["callable"]
-
-            def track_files(function):
-                from functools import wraps
-
-                @wraps(function)
-                async def invoke(*args, **kwargs):
-                    result = await function(*args, **kwargs)
-                    for identifier in result_attachment_ids(result):
-                        if identifier not in stage["file_ids"]:
-                            stage["file_ids"].append(identifier)
-                    return result
-
-                return invoke
-
-            tools[name] = {**tools[name], "callable": track_files(bound)}
+        tools[name] = await bind_tool_context(adapter, tool, draft["messages"], check=check,
+                                              pinned=pinned_context, on_result=track_files if stage else None)
     draft["tools"] = [{"type": "function", "function": tool["spec"]} for tool in tools.values()]
     return draft, tools

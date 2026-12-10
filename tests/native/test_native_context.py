@@ -1,6 +1,7 @@
 """Native hidden context through standalone exports; scripted provider only."""
 
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -87,14 +88,7 @@ class NativeContextTest(context.NativeRouteFixture):
         effective = [item for item in self.app.state.agent_contexts
                      if "NATIVE_CURRENT_USER_MEMORY" in str(item["messages"])]
         self.assertEqual(len(effective), 1)
-        from open_webui.utils.tools import get_updated_tool_function
-        tool = self.request.scope["lite_handoff_metadata"]["tools"]["agent_lookup"]
-        refreshed = await get_updated_tool_function(tool["callable"], {
-            "__messages__": [{"role": "user", "content": "OUTER_REFRESH_WITHOUT_MEMORY"}],
-            "__files__": []})
-        await refreshed()
-        self.assertIn("NATIVE_CURRENT_USER_MEMORY", str(self.app.state.agent_contexts[-1]["messages"]))
-        self.assertNotIn("OUTER_REFRESH_WITHOUT_MEMORY", str(self.app.state.agent_contexts[-1]["messages"]))
+        self.assertNotIn("agent_lookup", self.request.scope["lite_handoff_metadata"]["tools"])
 
     async def test_empty_registry_direct_answer_with_subagents_enabled(self):
         from fastapi.responses import StreamingResponse
@@ -142,13 +136,15 @@ class NativeContextTest(context.NativeRouteFixture):
             self.assertEqual(form_data["messages"][-1], {"role": "user", "content": FINAL_ANSWER_PROMPT})
             final_models.append(form_data["model"])
             async def stream():
-                yield 'data: {"choices":[{"index":0,"delta":{"content":"FINAL"},"finish_reason":"stop"}]}\n\n'
+                content = '{"decision":"finish"}' if form_data["model"] == self.router_llm else "FINAL"
+                yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": content},
+                                                         "finish_reason": "stop"}]}) + "\n\n"
                 yield "data: [DONE]\n\n"
             return StreamingResponse(stream(), media_type="text/event-stream")
         try:
             with patch.object(chat, "generate_openai_chat_completion", answer):
                 await self.run_loop(self.request, body, self.user, metadata)
-            self.assertEqual(final_models, [self.agent])
+            self.assertEqual(final_models, [self.agent, self.router_llm])
             self.assertEqual(len(self.seen), iterations)
         finally:
             await Config.upsert({"tools.output_max_chars": None})

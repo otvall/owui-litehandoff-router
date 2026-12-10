@@ -57,12 +57,14 @@ async def completion(request: Request):
     if model == "shared-router":
         assert "run_command" in names, names
         assert "delegate_task" not in names and "lite_parallel" not in names
-        if "reject-route" in question and "lite_delegate" in results and "reject" in results["lite_delegate"]:
+        if any(str(m.get("content")).startswith("[Current handoff stage data]") for m in messages):
+            answer = '{"decision":"finish"}'
+        elif "reject-route" in question and "lite_delegate" in results and "reject" in results["lite_delegate"]:
             answer = "PASS REJECT ROUTER"
         elif "direct" in question:
             answer = "PASS DIRECT"
         else:
-            calls = [("lite_delegate", {"agent_id": "shared-fixture-a"})]
+            calls = [("lite_delegate", {"agent_id": "shared-fixture-a", "objective": "Complete the requested task"})]
     elif "reject-command" in question and "reject" in results.get("run_command", ""):
         answer = "PASS REJECT AGENT"
     elif "stop" in question and "run_command" in results:

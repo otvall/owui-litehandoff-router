@@ -266,10 +266,12 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
             async def stream():
                 if not delegated and number and scenario=='stream_error':
                     raise RuntimeError('Expected stream failure')
-                if delegated or number<2:
+                if delegated and number:
+                    choice={'delta':{'content':'{"decision":"finish"}'},'finish_reason':'stop'}
+                elif delegated or number<2:
                     name='lite_delegate' if delegated else self.sid+('_hidden' if scenario=='filter' and number else '_identity')
                     if scenario=='openapi': name='lookup' if number==0 else 'server_two_lookup'
-                    arguments=({'agent_id':agent_id} if delegated else {} if name.endswith('_hidden') else
+                    arguments=({'agent_id':agent_id,'objective':'Run the MCP checks'} if delegated else {} if name.endswith('_hidden') else
                                {'value':scenario+'-'+str(number),'delay':60 if scenario=='stop' else 0})
                     choice={'delta':{'tool_calls':[{'index':0,'id':uuid4().hex,'type':'function',
                              'function':{'name':name,'arguments':json.dumps(arguments)}}]},'finish_reason':'tool_calls'}

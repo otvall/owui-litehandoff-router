@@ -613,6 +613,40 @@ class OWUIAdapter:
         )
         return body
 
+    async def stage_artifacts(self, request, state, metadata, stage):
+        """Read the native display output for this attempt's witnessed specialist calls."""
+        from open_webui import tasks
+        from open_webui.models.chats import Chats
+        from open_webui.utils.chat_id import is_saved_chat_id
+
+        chat_id, message_id = state.get("chat_id"), state.get("message_id")
+        if not chat_id or not message_id:
+            return []
+        ids = {cid for cid, record in state.get("stage_call_ids", {}).items()
+               if record["stage"] == stage["stage"] and record["executor"] == {
+                   "kind": "agent", "agent_id": stage["agent_id"]}}
+        if not ids:
+            return []
+        redis = getattr(request.app.state, "redis", None)
+        if redis or not metadata.get("task_id"):
+            snapshots = await tasks.get_response_streams_by_chat_id(redis, chat_id)
+        else:
+            snapshot = tasks.response_streams.get(metadata["task_id"])
+            snapshots = [snapshot] if snapshot else []
+        native_output = next((s["output"] for s in snapshots if s.get("chat_id") == chat_id
+                              and s.get("message_id") == message_id), None)
+        if native_output is None and is_saved_chat_id(chat_id):
+            message = await Chats.get_message_by_id_and_message_id(chat_id, message_id)
+            native_output = (message or {}).get("output", [])
+        artifacts = []
+        for item in native_output or ():
+            if (item.get("type") != "function_call_output" or item.get("call_id") not in ids
+                    or item.get("status") != "completed"):
+                continue
+            artifacts.extend(item.get("files") or [])
+            artifacts.extend({"type": "embed", "content": embed} for embed in item.get("embeds") or [])
+        return artifacts
+
     async def file(self, file_id, user):
         import asyncio
         from pathlib import Path
@@ -648,7 +682,12 @@ class OWUIAdapter:
             trace = trusted_routing_trace(message, chat_id, message.get("id"), WEBUI_SECRET_KEY)
             if trace:
                 state.setdefault("saved_call_ids", {})[trace["request_id"]] = trace.get("call_ids", {})
-                result.extend(stage["assignment"] for stage in trace.get("stages", ()))
+                for stage in trace.get("stages", ()):
+                    assignment = stage["assignment"]
+                    result.append(assignment)
+                    if stage.get("result"):
+                        key = context_handoff_key(assignment["receipt"])
+                        state.setdefault("saved_stage_results", {})[key] = stage["result"]["result"]
         return result
 
     def stage_approval(self, request, state):

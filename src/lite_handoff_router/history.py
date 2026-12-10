@@ -187,6 +187,25 @@ def current_profile_reads(state):
             and isinstance(agent_id := object_value(call.get("arguments")).get("agent_id"), str)}
 
 
+def completed_stage_content(state, boundary):
+    """Suppress public text already supplied in the current attempt's stage packet."""
+    stages = state.get("stages", ())
+    if not any(stage.get("result") for stage in stages):
+        return {}
+    assignments = {stage["assignment"]["call_id"]: stage for stage in stages}
+    current = None
+    overrides = {}
+    for index, message in enumerate(state["source"][boundary + 1:], boundary + 1):
+        if message.get("role") != "assistant":
+            continue
+        if current and current.get("result"):
+            overrides[index] = ""
+        for call in message.get("tool_calls") or ():
+            if call.get("id") in assignments:
+                current = assignments[call["id"]]
+    return overrides
+
+
 def router_projection(state, tool_names, skill_ids, *, window=None, readable_profiles=()):
     messages = state["source"]
     boundary = state.get("user_boundary", last_user(messages))
@@ -265,7 +284,8 @@ def router_projection(state, tool_names, skill_ids, *, window=None, readable_pro
             continue
         selected.append(exchange)
     positions = {}
-    output = reconstruct(messages, selected, images=True, positions=positions, call_arguments=route_stubs)
+    output = reconstruct(messages, selected, images=True, positions=positions, call_arguments=route_stubs,
+                         assistant_content=completed_stage_content(state, boundary))
     for source_index, value in {**overrides, **packets}.items():
         original = output[positions[source_index]]
         output[positions[source_index]] = {"role": "tool", "tool_call_id": original["tool_call_id"],
@@ -438,36 +458,25 @@ def dialogue_stages(state, starts, batches, boundary):
     messages = state["source"]
     for start, end in zip(starts, starts[1:] + [len(messages)]):
         stages = []
-        returns = {}
         invalid = False
         for i in range(start + 1, end):
             group = {e.call_index: e for e in batches.get(i, ())}
             for n, call in enumerate(messages[i].get("tool_calls") or ()):
                 name = (call.get("function") or {}).get("name")
-                if name not in {"lite_delegate", "return_to_router"}:
+                if name != "lite_delegate":
                     continue
                 exchange = group.get(n)
                 if exchange is None:
                     invalid = True
                     break
                 result = messages[exchange.result_index]
-                if name == "lite_delegate":
-                    marker = handoff_evidence(call, result)
-                    if (not marker or exchange.executor != {"kind": "router"}
-                            or marker["stage"] != len(stages) + 1
-                            or stages and marker["request_id"] != stages[0][1]["request_id"]):
-                        invalid = True
-                        break
-                    stages.append((exchange, marker))
-                else:
-                    receipt = object_value(result.get("content"))
-                    if (stages and receipt.get("__lite_delegate__") == "v3"
-                            and receipt.get("stage") == len(stages)
-                            and receipt.get("request_id") == stages[-1][1]["request_id"]
-                            and receipt.get("agent_id") == stages[-1][1]["agent_id"]
-                            and exchange.executor == {"kind": "agent", "agent_id": receipt["agent_id"]}):
-                        args = object_value(call["function"].get("arguments"))
-                        returns[len(stages)] = (exchange, args.get("result"))
+                marker = handoff_evidence(call, result)
+                if (not marker or exchange.executor != {"kind": "router"}
+                        or marker["stage"] != len(stages) + 1
+                        or stages and marker["request_id"] != stages[0][1]["request_id"]):
+                    invalid = True
+                    break
+                stages.append((exchange, marker))
         if invalid:
             continue
         previous = start
@@ -476,10 +485,9 @@ def dialogue_stages(state, starts, batches, boundary):
                     stage["assignment"]["receipt"] == marker for stage in state.get("stages", ())):
                 continue
             next_batch = stages[index + 1][0].batch if index + 1 < len(stages) else end
-            returned = returns.get(index + 1)
-            stop = returned[0].result_index + 1 if returned else next_batch
-            yield previous, stop, handoff, marker, returned[1] if returned else None
-            previous = stop - 1
+            previous_result = state.get("saved_stage_results", {}).get(context_handoff_key(marker))
+            yield previous, next_batch, handoff, marker, previous_result
+            previous = next_batch - 1
 
 
 def foreign_turn(state, handoff, end, owner, batches, overrides):
@@ -487,7 +495,7 @@ def foreign_turn(state, handoff, end, owner, batches, overrides):
     events, moved = [], []
     reply = None
     excluded = READERS | NATIVE_CONTEXT_NAMES | {
-        HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, "lite_delegate", "return_to_router", "delegate_task"}
+        HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, "lite_delegate", "delegate_task"}
     for i in range(handoff.batch, end):
         message = messages[i]
         if message.get("role") != "assistant":
@@ -534,8 +542,7 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
     if state.get("stages"):
         assigned = state["stages"][-1]["assignment"]["generation"]
         selected = [e for e in selected if e.batch < boundary or (
-            e.generation is not None and e.generation > assigned
-            and exchange_name(messages, e) != "return_to_router")]
+            e.generation is not None and e.generation > assigned)]
     selected = [e for e in selected if not native_record(
         state, messages[e.batch]["tool_calls"][e.call_index], messages[e.result_index])]
     native_seen = set()
@@ -561,6 +568,7 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
             image_indices.add(index)
     positions = {}
     assistant_content, historical_turns = agent_dialogue(state, agent_id, exchanges, boundary)
+    assistant_content.update(completed_stage_content(state, boundary))
     output = project_native_results(reconstruct(
         messages, selected, images=image_indices, positions=positions, assistant_content=assistant_content,
         historical_turns=historical_turns), state)

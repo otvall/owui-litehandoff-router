@@ -75,8 +75,8 @@ async def check_initial_stream(response):
 def routing_completion_status(event):
     if event.get("status") in {"failed", "incomplete", "cancelled"} or provider_event_error(event) or event.get("type") in {"response.failed", "response.incomplete"}:
         return "failed"
-    if event.get("type") == "response.completed":
-        output = (event.get("response") or {}).get("output") or []
+    if event.get("type") == "response.completed" or event.get("status") == "completed" and "output" in event:
+        output = (event.get("response") or event).get("output") or []
         return "tools_pending" if any(item.get("type") == "function_call" for item in output) else "completed"
     reasons = {choice.get("finish_reason") for choice in event.get("choices") or ()}
     if reasons & {"length", "content_filter"}:
@@ -191,6 +191,10 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 entry["name"] += function.get("name") or ""
                 arguments = function.get("arguments") or ""
                 entry["arguments"] += json.dumps(arguments) if isinstance(arguments, dict) else arguments
+        if data.get("type") == "response.completed":
+            for index, output in enumerate((data.get("response") or {}).get("output", [])):
+                if output.get("type") == "function_call":
+                    event({"item": output, "output_index": index})
         item = data.get("item") or {}
         if item.get("type") == "function_call":
             key = ("responses", data.get("output_index", item.get("id")))
@@ -265,85 +269,5 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 await on_usage(usage)
             if on_finish:
                 await on_finish(routing_status_on_close or routing_status or "incomplete")
-    response.body_iterator = stream()
-    return response
-
-
-def intermediate_response(response):
-    """Expose native tool calls while keeping intermediate prose out of chat."""
-    failure = "Промежуточный агент завершил этап без вызова инструмента или возврата результата."
-
-    def project(event):
-        for choice in event.get("choices") or ():
-            for key in ("delta", "message"):
-                message = choice.get(key)
-                if isinstance(message, dict):
-                    for field in ("content", "reasoning", "reasoning_content", "refusal", "audio"):
-                        message.pop(field, None)
-        kind = event.get("type", "")
-        if kind.startswith(("response.output_text.", "response.reasoning", "response.refusal.",
-                            "response.content_part.")):
-            return None
-        if isinstance(event.get("item"), dict) and event["item"].get("type") in {"message", "reasoning"}:
-            return None
-        for obj in (event, event.get("response") or {}):
-            if isinstance(obj.get("output"), list):
-                obj["output"] = [item for item in obj["output"] if item.get("type") not in {"message", "reasoning"}]
-        return event
-
-    def has_call(event):
-        return (any((choice.get("message") or choice.get("delta") or {}).get("tool_calls")
-                    for choice in event.get("choices") or ())
-                or (event.get("item") or {}).get("type") == "function_call"
-                or any(item.get("type") == "function_call"
-                       for item in (event.get("response") or event).get("output") or ()))
-
-    if isinstance(response, dict):
-        if routing_completion_status(response) == "failed":
-            raise ValueError("Промежуточная генерация прервана.")
-        if not has_call(response):
-            raise ValueError(failure)
-        return project(deepcopy(response))
-
-    original = response.body_iterator
-
-    async def stream():
-        framer = StreamLines()
-        seen_call = terminal = False
-
-        def line_out(line):
-            nonlocal seen_call, terminal
-            if not line.startswith(b"data:"):
-                return line + b"\n"
-            raw = line[5:].strip()
-            if raw == b"[DONE]":
-                if not seen_call:
-                    raise ValueError(failure)
-                terminal = True
-                return line + b"\n"
-            event = json.loads(raw)
-            seen_call = seen_call or has_call(event)
-            status = routing_completion_status(event)
-            if status == "failed":
-                raise ValueError("Промежуточная генерация прервана.")
-            if status:
-                if not seen_call:
-                    raise ValueError(failure)
-                terminal = True
-            visible = project(event)
-            return b"data: " + json.dumps(visible, ensure_ascii=False).encode() + b"\n" if visible else b""
-
-        try:
-            async for chunk in original:
-                for line in framer.feed(chunk):
-                    yield line_out(line)
-            for line in framer.finish():
-                yield line_out(line)
-            if not terminal:
-                raise ValueError("Поток промежуточного агента оборвался.")
-        finally:
-            if hasattr(original, "aclose"):
-                await original.aclose()
-
     response.body_iterator = stream()
     return response

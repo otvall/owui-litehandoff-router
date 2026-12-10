@@ -559,18 +559,18 @@ def control_generation(state, name, arguments):
     if state.get('stopped'):
         raise ValueError('Ход остановлен.')
     agent = state.get('active_agent')
-    if agent and name != 'return_to_router':
+    if agent:
         raise ValueError('Nested delegation is disabled')
     calls = [c for c in state.get('audit', []) if c.get('generation') == state.get('generation')]
     if not calls:
         raise ValueError('Cannot verify ' + name + ': no Tool calls were observed in its actual generation')
     if len(calls) != 1:
         raise ValueError(name + ' must be the only Tool call in its actual generation')
-    executor = {'kind': 'agent', 'agent_id': agent} if agent else {'kind': 'router'}
+    executor = {'kind': 'router'}
     if not calls[0].get('id') or calls[0].get('name') != name or calls[0].get('executor') != executor:
         raise ValueError(name + ' does not match the observed Router Tool call')
     observed = calls[0].get('arguments')
-    if not isinstance(observed, dict) or {key: value for key, value in observed.items() if key not in {'__approval__', '__labels__', 'task'}} != arguments:
+    if not isinstance(observed, dict) or {key: value for key, value in observed.items() if key not in {'__approval__', '__labels__'}} != arguments:
         raise ValueError(name + ' arguments do not match the observed Tool call')
     return calls[0]['id']
 
@@ -578,34 +578,24 @@ def delegate_tool(adapter, request, user, metadata, state):
     """Build a request-local native Tool; no Workspace Tool upload is needed."""
     stage_count = len(state.get('stages', []))
 
-    async def lite_delegate(agent_id: str, mode=None, objective=None) -> str:
+    async def lite_delegate(agent_id: str, objective: str) -> str:
         actor = await adapter.user(user.id)
         current = require(request, metadata, actor.id)
         if current is not state or stage_count != len(state.get('stages', [])):
             raise ValueError('Stale delegate request context')
         target = agent_id if agent_id in state['registry'] else None
         try:
-            arguments = {'agent_id': agent_id}
-            if mode is not None:
-                arguments['mode'] = mode
-            if objective is not None:
-                arguments['objective'] = objective
+            arguments = {'agent_id': agent_id, 'objective': objective}
             call_id = control_generation(current, 'lite_delegate', arguments)
-            if mode not in (None, 'final', 'intermediate') or (mode == 'intermediate' and (not (isinstance(objective, str) and objective.strip()))):
-                raise ValueError('An intermediate assignment requires a nonempty objective and valid mode')
-            if state.get('max_handoffs_per_turn', 1) == 1 and len(arguments) != 1:
-                raise ValueError('Sequential assignments are disabled')
+            if not isinstance(objective, str) or not objective.strip():
+                raise ValueError('A nonempty stage objective is required')
             result = await delegate(adapter, request, actor, current, agent_id, call_id=call_id, arguments=arguments)
         except Exception:
             await record_routing_event(adapter, state, actor, 'handoff', 'rejected', target)
             raise
         await record_routing_event(adapter, state, actor, 'handoff', 'accepted', target)
         return result
-    tool = {'spec': {'name': 'lite_delegate', 'description': "Hand off this user request and its current chat to an exact advertised Workspace Model ID. Call alone. Pass only agent_id; do not pass task or rewrite the user's request.", 'parameters': {'type': 'object', 'additionalProperties': False, 'properties': {'agent_id': {'type': 'string', 'description': 'Workspace Model ID from the current routing manifest.', 'enum': list(state['registry'])}}, 'required': ['agent_id']}}, 'callable': lite_delegate}
-    if state.get('max_handoffs_per_turn', 1) > 1:
-        tool['spec']['description'] = 'Call alone. Choose a final agent for a direct answer, or an intermediate agent with an objective. Wait for its result before choosing another agent.'
-        tool['spec']['parameters']['properties'].update(mode={'type': 'string', 'enum': ['intermediate', 'final']}, objective={'type': 'string', 'description': 'Specific objective of this stage.'})
-    return tool
+    return {'spec': {'name': 'lite_delegate', 'description': 'Hand off this user request and its current chat to an exact advertised Workspace Model ID. Call alone with the exact agent_id and a specific objective for this stage.', 'parameters': {'type': 'object', 'additionalProperties': False, 'properties': {'agent_id': {'type': 'string', 'description': 'Workspace Model ID from the current routing manifest.', 'enum': list(state['registry'])}, 'objective': {'type': 'string', 'minLength': 1}}, 'required': ['agent_id', 'objective']}}, 'callable': lite_delegate}
 
 def tool_image(message):
     content = message.get('content')
@@ -686,30 +676,6 @@ def result_attachment_ids(result):
         return direct + attachment_ids(result.get('files'))
     return []
 
-def return_tool(adapter, request, user, metadata, state, stage):
-
-    async def return_to_router(result: str, file_ids=None):
-        actor = await adapter.user(user.id)
-        if require(request, metadata, actor.id) is not state or not state.get('stages') or state['stages'][-1] is not stage or stage.get('returned') or (state['active_agent'] != stage['agent_id']) or (stage['mode'] != 'intermediate'):
-            raise ValueError('Stale intermediate stage')
-        arguments = {'result': result}
-        if file_ids is not None:
-            arguments['file_ids'] = file_ids
-        call_id = control_generation(state, 'return_to_router', arguments)
-        if not isinstance(result, str) or not result.strip():
-            raise ValueError('A nonempty stage result is required')
-        if file_ids is not None and (not isinstance(file_ids, list) or not all((isinstance(f, str) for f in file_ids))):
-            raise ValueError('Invalid stage file IDs')
-        for file_id in file_ids or []:
-            known = set(state.get('input_file_ids', ()))
-            for prior in state['stages']:
-                known.update(prior.get('file_ids', ()))
-            if file_id not in known:
-                raise ValueError('File is outside this stage')
-            await adapter.file(file_id, actor)
-        return reserve_transition(state, 'return_to_router', call_id, arguments)
-    return {'spec': {'name': 'return_to_router', 'description': 'Call alone to return your completed stage result to Router.', 'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['result'], 'properties': {'result': {'type': 'string'}, 'file_ids': {'type': 'array', 'items': {'type': 'string'}}}}}, 'callable': return_to_router}
-
 def confirmed_transition(state, messages):
     pending = state.get('transition')
     if not pending:
@@ -720,7 +686,7 @@ def confirmed_transition(state, messages):
         call = current[i]['tool_calls'][n]
         fn = call.get('function') or {}
         args = object_value(fn.get('arguments'))
-        args = {k: v for k, v in args.items() if k not in {'task', '__approval__', '__labels__'}}
+        args = {k: v for k, v in args.items() if k not in {'__approval__', '__labels__'}}
         if call.get('id') == pending['call_id'] and fn.get('name') == pending['name'] and (args == pending['arguments']) and matching_receipt(current[r].get('content'), pending['receipt'], pending['call_id']):
             matches.append(r)
     if len(matches) != 1:
@@ -757,13 +723,13 @@ def restore_handoff_receipts(messages, records):
 """Bind a Tool's effective context through OWUI's native callable refresh."""
 import inspect
 
-async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None):
+async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, resolve=None, on_result=None):
     function = tool['callable']
     original = getattr(function, '__function__', function)
     extra = getattr(function, '__extra_params__', None)
     signature = inspect.signature(original)
     pinned = {key: value for key, value in (pinned or {}).items() if key in signature.parameters}
-    if check is None and resolve is None and (not pinned) and (messages is None or '__messages__' not in signature.parameters):
+    if check is None and resolve is None and (not pinned) and (on_result is None) and (messages is None or '__messages__' not in signature.parameters):
         return tool
 
     async def protected(*args, **kwargs):
@@ -778,7 +744,11 @@ async def bind_tool_context(adapter, tool, messages, check=None, pinned=None, re
             overrides = await resolve(arguments)
             kwargs.update({key: value for key, value in overrides.items() if key in signature.parameters})
         result = original(*args, **kwargs)
-        return await result if inspect.isawaitable(result) else result
+        if inspect.isawaitable(result):
+            result = await result
+        if on_result:
+            on_result(result)
+        return result
     protected.__name__ = getattr(original, '__name__', 'tool')
     protected.__signature__ = signature
     try:
@@ -1266,6 +1236,24 @@ def reconstruct(messages, selected, *, images=False, positions=None, assistant_c
 def current_profile_reads(state):
     return {agent_id for call in state['audit'] if call.get('name') == ROUTING_PROFILE_READER and call.get('executor') == {'kind': 'router'} and isinstance((agent_id := object_value(call.get('arguments')).get('agent_id')), str)}
 
+def completed_stage_content(state, boundary):
+    """Suppress public text already supplied in the current attempt's stage packet."""
+    stages = state.get('stages', ())
+    if not any((stage.get('result') for stage in stages)):
+        return {}
+    assignments = {stage['assignment']['call_id']: stage for stage in stages}
+    current = None
+    overrides = {}
+    for index, message in enumerate(state['source'][boundary + 1:], boundary + 1):
+        if message.get('role') != 'assistant':
+            continue
+        if current and current.get('result'):
+            overrides[index] = ''
+        for call in message.get('tool_calls') or ():
+            if call.get('id') in assignments:
+                current = assignments[call['id']]
+    return overrides
+
 def router_projection(state, tool_names, skill_ids, *, window=None, readable_profiles=()):
     messages = state['source']
     boundary = state.get('user_boundary', last_user(messages))
@@ -1326,7 +1314,7 @@ def router_projection(state, tool_names, skill_ids, *, window=None, readable_pro
             continue
         selected.append(exchange)
     positions = {}
-    output = reconstruct(messages, selected, images=True, positions=positions, call_arguments=route_stubs)
+    output = reconstruct(messages, selected, images=True, positions=positions, call_arguments=route_stubs, assistant_content=completed_stage_content(state, boundary))
     for source_index, value in {**overrides, **packets}.items():
         original = output[positions[source_index]]
         output[positions[source_index]] = {'role': 'tool', 'tool_call_id': original['tool_call_id'], 'content': json.dumps(value, ensure_ascii=False)}
@@ -1471,30 +1459,23 @@ def dialogue_stages(state, starts, batches, boundary):
     messages = state['source']
     for start, end in zip(starts, starts[1:] + [len(messages)]):
         stages = []
-        returns = {}
         invalid = False
         for i in range(start + 1, end):
             group = {e.call_index: e for e in batches.get(i, ())}
             for n, call in enumerate(messages[i].get('tool_calls') or ()):
                 name = (call.get('function') or {}).get('name')
-                if name not in {'lite_delegate', 'return_to_router'}:
+                if name != 'lite_delegate':
                     continue
                 exchange = group.get(n)
                 if exchange is None:
                     invalid = True
                     break
                 result = messages[exchange.result_index]
-                if name == 'lite_delegate':
-                    marker = handoff_evidence(call, result)
-                    if not marker or exchange.executor != {'kind': 'router'} or marker['stage'] != len(stages) + 1 or (stages and marker['request_id'] != stages[0][1]['request_id']):
-                        invalid = True
-                        break
-                    stages.append((exchange, marker))
-                else:
-                    receipt = object_value(result.get('content'))
-                    if stages and receipt.get('__lite_delegate__') == 'v3' and (receipt.get('stage') == len(stages)) and (receipt.get('request_id') == stages[-1][1]['request_id']) and (receipt.get('agent_id') == stages[-1][1]['agent_id']) and (exchange.executor == {'kind': 'agent', 'agent_id': receipt['agent_id']}):
-                        args = object_value(call['function'].get('arguments'))
-                        returns[len(stages)] = (exchange, args.get('result'))
+                marker = handoff_evidence(call, result)
+                if not marker or exchange.executor != {'kind': 'router'} or marker['stage'] != len(stages) + 1 or (stages and marker['request_id'] != stages[0][1]['request_id']):
+                    invalid = True
+                    break
+                stages.append((exchange, marker))
         if invalid:
             continue
         previous = start
@@ -1502,16 +1483,15 @@ def dialogue_stages(state, starts, batches, boundary):
             if start >= boundary and (not any((stage['assignment']['receipt'] == marker for stage in state.get('stages', ())))):
                 continue
             next_batch = stages[index + 1][0].batch if index + 1 < len(stages) else end
-            returned = returns.get(index + 1)
-            stop = returned[0].result_index + 1 if returned else next_batch
-            yield (previous, stop, handoff, marker, returned[1] if returned else None)
-            previous = stop - 1
+            previous_result = state.get('saved_stage_results', {}).get(context_handoff_key(marker))
+            yield (previous, next_batch, handoff, marker, previous_result)
+            previous = next_batch - 1
 
 def foreign_turn(state, handoff, end, owner, batches, overrides):
     messages = state['source']
     events, moved = ([], [])
     reply = None
-    excluded = READERS | NATIVE_CONTEXT_NAMES | {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, 'lite_delegate', 'return_to_router', 'delegate_task'}
+    excluded = READERS | NATIVE_CONTEXT_NAMES | {HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL, ROUTING_PROFILE_READER, 'lite_delegate', 'delegate_task'}
     for i in range(handoff.batch, end):
         message = messages[i]
         if message.get('role') != 'assistant':
@@ -1547,7 +1527,7 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
     selected = [e for e in exchanges if e.executor == {'kind': 'agent', 'agent_id': agent_id} and exchange_name(messages, e) in tool_names and (exchange_name(messages, e) not in {SKILL_CATALOG, HISTORICAL_AGENT_TURN, CONVERSATION_HISTORY_TOOL}) and (exchange_name(messages, e) not in READERS or (e.batch > boundary and skill_is_current(messages, e, skill_ids)))]
     if state.get('stages'):
         assigned = state['stages'][-1]['assignment']['generation']
-        selected = [e for e in selected if e.batch < boundary or (e.generation is not None and e.generation > assigned and (exchange_name(messages, e) != 'return_to_router'))]
+        selected = [e for e in selected if e.batch < boundary or (e.generation is not None and e.generation > assigned)]
     selected = [e for e in selected if not native_record(state, messages[e.batch]['tool_calls'][e.call_index], messages[e.result_index])]
     native_seen = set()
     for exchange in exchanges:
@@ -1569,6 +1549,7 @@ def agent_projection(state, agent_id, tool_names, skill_ids, *, window=None):
             image_indices.add(index)
     positions = {}
     assistant_content, historical_turns = agent_dialogue(state, agent_id, exchanges, boundary)
+    assistant_content.update(completed_stage_content(state, boundary))
     output = project_native_results(reconstruct(messages, selected, images=image_indices, positions=positions, assistant_content=assistant_content, historical_turns=historical_turns), state)
     if window is not None:
         window.capture(output, historical_origins(state, selected, positions, boundary))
@@ -1918,8 +1899,8 @@ async def check_initial_stream(response):
 def routing_completion_status(event):
     if event.get('status') in {'failed', 'incomplete', 'cancelled'} or provider_event_error(event) or event.get('type') in {'response.failed', 'response.incomplete'}:
         return 'failed'
-    if event.get('type') == 'response.completed':
-        output = (event.get('response') or {}).get('output') or []
+    if event.get('type') == 'response.completed' or (event.get('status') == 'completed' and 'output' in event):
+        output = (event.get('response') or event).get('output') or []
         return 'tools_pending' if any((item.get('type') == 'function_call' for item in output)) else 'completed'
     reasons = {choice.get('finish_reason') for choice in event.get('choices') or ()}
     if reasons & {'length', 'content_filter'}:
@@ -2030,6 +2011,10 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 entry['name'] += function.get('name') or ''
                 arguments = function.get('arguments') or ''
                 entry['arguments'] += json.dumps(arguments) if isinstance(arguments, dict) else arguments
+        if data.get('type') == 'response.completed':
+            for index, output in enumerate((data.get('response') or {}).get('output', [])):
+                if output.get('type') == 'function_call':
+                    event({'item': output, 'output_index': index})
         item = data.get('item') or {}
         if item.get('type') == 'function_call':
             key = ('responses', data.get('output_index', item.get('id')))
@@ -2100,76 +2085,6 @@ def observe_response(response, state, executor, *, on_usage=None, on_finish=None
                 await on_usage(usage)
             if on_finish:
                 await on_finish(routing_status_on_close or routing_status or 'incomplete')
-    response.body_iterator = stream()
-    return response
-
-def intermediate_response(response):
-    """Expose native tool calls while keeping intermediate prose out of chat."""
-    failure = 'Промежуточный агент завершил этап без вызова инструмента или возврата результата.'
-
-    def project(event):
-        for choice in event.get('choices') or ():
-            for key in ('delta', 'message'):
-                message = choice.get(key)
-                if isinstance(message, dict):
-                    for field in ('content', 'reasoning', 'reasoning_content', 'refusal', 'audio'):
-                        message.pop(field, None)
-        kind = event.get('type', '')
-        if kind.startswith(('response.output_text.', 'response.reasoning', 'response.refusal.', 'response.content_part.')):
-            return None
-        if isinstance(event.get('item'), dict) and event['item'].get('type') in {'message', 'reasoning'}:
-            return None
-        for obj in (event, event.get('response') or {}):
-            if isinstance(obj.get('output'), list):
-                obj['output'] = [item for item in obj['output'] if item.get('type') not in {'message', 'reasoning'}]
-        return event
-
-    def has_call(event):
-        return any(((choice.get('message') or choice.get('delta') or {}).get('tool_calls') for choice in event.get('choices') or ())) or (event.get('item') or {}).get('type') == 'function_call' or any((item.get('type') == 'function_call' for item in (event.get('response') or event).get('output') or ()))
-    if isinstance(response, dict):
-        if routing_completion_status(response) == 'failed':
-            raise ValueError('Промежуточная генерация прервана.')
-        if not has_call(response):
-            raise ValueError(failure)
-        return project(deepcopy(response))
-    original = response.body_iterator
-
-    async def stream():
-        framer = StreamLines()
-        seen_call = terminal = False
-
-        def line_out(line):
-            nonlocal seen_call, terminal
-            if not line.startswith(b'data:'):
-                return line + b'\n'
-            raw = line[5:].strip()
-            if raw == b'[DONE]':
-                if not seen_call:
-                    raise ValueError(failure)
-                terminal = True
-                return line + b'\n'
-            event = json.loads(raw)
-            seen_call = seen_call or has_call(event)
-            status = routing_completion_status(event)
-            if status == 'failed':
-                raise ValueError('Промежуточная генерация прервана.')
-            if status:
-                if not seen_call:
-                    raise ValueError(failure)
-                terminal = True
-            visible = project(event)
-            return b'data: ' + json.dumps(visible, ensure_ascii=False).encode() + b'\n' if visible else b''
-        try:
-            async for chunk in original:
-                for line in framer.feed(chunk):
-                    yield line_out(line)
-            for line in framer.finish():
-                yield line_out(line)
-            if not terminal:
-                raise ValueError('Поток промежуточного агента оборвался.')
-        finally:
-            if hasattr(original, 'aclose'):
-                await original.aclose()
     response.body_iterator = stream()
     return response
 
@@ -2881,18 +2796,16 @@ class CompletionContext:
                 self.adapter.stage_approval(self.request, self.state)
         usage_handler = record_usage if self.target or self.summary else None
         trace_handler = record_outcome if self.state.get('routing_trace') is not None else None
-        stages = self.state.get('stages', [])
-        intermediate = self.target and stages and (stages[-1]['mode'] == 'intermediate')
         if hasattr(response, 'body_iterator'):
             observed = observe_response(response, self.state, executor, on_usage=usage_handler, on_finish=trace_handler)
-            return intermediate_response(observed) if intermediate else observed
+            return observed
         if usage_handler:
             await usage_handler(response.get('usage') if isinstance(response, dict) else None)
         observed = observe_response(response, self.state, executor)
         if trace_handler:
             status = routing_completion_status(response) if isinstance(response, dict) else None
             await trace_handler(status or 'incomplete')
-        return intermediate_response(observed) if intermediate else observed
+        return observed
 
 # Source: model_execution
 """Prepare one model's payload and executable capabilities before publication."""
@@ -2984,20 +2897,29 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         catalog_context = skill_catalog_messages(state, model['id'], catalog)
         if not target:
             guidance = {'role': 'system', 'content': routing_guidance()}
-            if state.get('max_handoffs_per_turn', 1) > 1:
-                remaining = state['max_handoffs_per_turn'] - len(state.get('stages', ()))
-                guidance['content'] += f' Remaining assignments this turn: {remaining}. Use an intermediate assignment only when the next decision depends on its result. After return, inspect the stage data. Answer directly when sufficient, otherwise read the selected profile before assigning.'
             draft['messages'].insert(0, guidance)
             primary_systems.append(deepcopy(guidance))
     elif not target:
         guidance = {'role': 'system', 'content': 'Skill reading and agent delegation are disabled for this model.'}
         draft['messages'].append(guidance)
         primary_systems.append(deepcopy(guidance))
+    if state.get('stages'):
+        if target:
+            instruction = 'Execute only your assigned objective from the current stage data. Use your own tools to verify the result. Publish your answer directly to the user. Other parts of the original request are handled by the Router.'
+        else:
+            remaining = state['max_handoffs_per_turn'] - len(state['stages'])
+            if remaining == 0 or body.get('tool_choice') == 'none':
+                draft['response_format'] = {'type': 'json_object'}
+            instruction = f'PRIVATE ROUTER CONTROL. The user has already seen each published stage result. Remaining specialist assignments: {remaining}. Check the original request. For another necessary assignment, read its profile if needed and call lite_delegate with agent_id and objective. Otherwise output exactly one JSON object, no Markdown. All parts completed: {{"decision":"finish"}}. A required step cannot be done: {{"decision":"blocked","message":"brief reason in the user language"}}.'
+        control_instruction = {'role': 'system', 'content': instruction}
+        draft['messages'].append(control_instruction)
+        if not target:
+            primary_systems.append(deepcopy(control_instruction))
     stage_data = []
     stage_files = []
     for prior in state.get('stages', ()):
-        if prior.get('returned'):
-            result = prior['returned']['arguments']
+        if prior.get('result'):
+            result = prior['result']
             stage_data.append({'agent_id': prior['agent_id'], 'stage': prior['stage'], 'objective': prior['objective'], **result})
             for file_id in result.get('file_ids', []):
                 attachment = await adapter.file(file_id, user)
@@ -3051,14 +2973,9 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
         for name in ROUTING_TOOLS:
             tools.pop(name, None)
     stages = state.get('stages', [])
-    staged = state.get('max_handoffs_per_turn', 1) > 1
     stage = stages[-1] if stages and target else None
-    if staged:
-        if 'return_to_router' in tools:
-            raise ValueError('Reserved stage Tool collision: return_to_router')
-        if stage and stage['mode'] == 'intermediate':
-            tools['return_to_router'] = return_tool(adapter, request, user, metadata, state, stage)
-            draft['messages'].append({'role': 'system', 'content': 'You are the intermediate agent. Use your own tools for the stage objective. Complete the stage by calling return_to_router alone with the exact result.'})
+    if 'return_to_router' in tools:
+        raise ValueError('Reserved stage Tool collision: return_to_router')
     if skill_ids:
         builtins = await adapter.builtins(request, model, {**extra, '__user__': owner.model_dump(), '__skill_ids__': skill_ids})
         for name in READERS:
@@ -3102,7 +3019,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     if collisions:
         raise ValueError('Reserved Tool collision: ' + ', '.join(sorted(collisions)))
     draft['tools'] = [{'type': 'function', 'function': tool['spec']} for tool in tools.values()]
-    stage_names = {'return_to_router'} if staged else set()
+    stage_names = {'return_to_router'}
     protected = {name: (tool['callable'], deepcopy(tool['spec']), tool.get('tool_id'), tool.get('type')) for name, tool in tools.items() if name in READERS | ROUTING_TOOLS | terminal_names | {ROUTING_PROFILE_READER} | stage_names}
     metadata['tools'] = tools
     metadata['model_id'] = model['id']
@@ -3186,6 +3103,13 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             packet['files'] = stage_files
         draft['messages'].insert(last_user(draft['messages']), packet)
         state['stage_packet'] = packet
+    if stages and (not target):
+        draft['messages'].append({'role': 'system', 'content': 'This is the private Router decision after the specialist. Compare every requested outcome with the published evidence. A completed forecast is not a sent email. If a specialist says another action remains, use a separate native tool call to assign that action to an eligible specialist when available. If no calls are needed, return only valid JSON: {"decision":"finish"} or {"decision":"blocked","message":"specific outstanding action and reason"}.'})
+
+    def track_files(result):
+        for identifier in result_attachment_ids(result):
+            if identifier not in stage['file_ids']:
+                stage['file_ids'].append(identifier)
     for name, tool in list(tools.items()):
         if not isinstance(tool, dict) or (tool.get('spec') or {}).get('name') != name:
             raise ValueError('Tool schema name does not match its registry key: ' + name)
@@ -3202,33 +3126,18 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             async def check(arguments, identifier=identifier):
                 await resources.tool(identifier)
         pinned_context = {'__metadata__': {k: v for k, v in final_metadata.items() if k != 'initial_output'}} if (state.get('native_context') or {}).get('records') else None
-        if staged or state.get('verified_approval'):
+        if stages or state.get('verified_approval') or (target is None and 'active_agent' in state):
             access_check = check
             stage_count = len(stages)
 
             async def check(arguments, access_check=access_check):
-                if state['active_agent'] != target or len(state.get('stages', ())) != stage_count or state.get('stopped'):
+                if state['active_agent'] != target or len(state.get('stages', ())) != stage_count or state.get('stopped') or (state.get('phase') == 'finished'):
                     raise ValueError('Stale stage Tool')
                 if state.get('verified_approval'):
                     await adapter.check_resumed_turn(state)
                 if access_check:
                     await access_check(arguments)
-        tools[name] = await bind_tool_context(adapter, tool, draft['messages'], check=check, pinned=pinned_context)
-        if staged and stage and (stage['mode'] == 'intermediate') and (name != 'return_to_router'):
-            bound = tools[name]['callable']
-
-            def track_files(function):
-                from functools import wraps
-
-                @wraps(function)
-                async def invoke(*args, **kwargs):
-                    result = await function(*args, **kwargs)
-                    for identifier in result_attachment_ids(result):
-                        if identifier not in stage['file_ids']:
-                            stage['file_ids'].append(identifier)
-                    return result
-                return invoke
-            tools[name] = {**tools[name], 'callable': track_files(bound)}
+        tools[name] = await bind_tool_context(adapter, tool, draft['messages'], check=check, pinned=pinned_context, on_result=track_files if stage else None)
     draft['tools'] = [{'type': 'function', 'function': tool['spec']} for tool in tools.values()]
     return (draft, tools)
 
@@ -3248,8 +3157,6 @@ async def prepare_execution(adapter, request, body, user, metadata, state, event
             state['historical_handoff_statuses'] = await adapter.historical_handoff_statuses(request, metadata, state, user)
         draft, tools = await prepare_model(adapter, request, body, user, metadata_draft(metadata), state, state['router_llm'], events, target=target)
         if final_instruction is not None:
-            if target and state.get('stages') and (state['stages'][-1]['mode'] == 'intermediate'):
-                raise ValueError('Лимит итераций OWUI исчерпан до возврата промежуточного результата.')
             draft['tool_choice'] = 'none'
             draft['messages'].append(final_instruction)
         completion = CompletionContext(adapter, request, user, state, draft, target, emitter=events['__event_emitter__'])
@@ -3777,6 +3684,35 @@ class OWUIAdapter:
         body, _ = await process_filter_functions(request=request, filter_context=None, filter_functions=filters, filter_type='inlet', form_data=body, extra_params=extra)
         return body
 
+    async def stage_artifacts(self, request, state, metadata, stage):
+        """Read the native display output for this attempt's witnessed specialist calls."""
+        from open_webui import tasks
+        from open_webui.models.chats import Chats
+        from open_webui.utils.chat_id import is_saved_chat_id
+        chat_id, message_id = (state.get('chat_id'), state.get('message_id'))
+        if not chat_id or not message_id:
+            return []
+        ids = {cid for cid, record in state.get('stage_call_ids', {}).items() if record['stage'] == stage['stage'] and record['executor'] == {'kind': 'agent', 'agent_id': stage['agent_id']}}
+        if not ids:
+            return []
+        redis = getattr(request.app.state, 'redis', None)
+        if redis or not metadata.get('task_id'):
+            snapshots = await tasks.get_response_streams_by_chat_id(redis, chat_id)
+        else:
+            snapshot = tasks.response_streams.get(metadata['task_id'])
+            snapshots = [snapshot] if snapshot else []
+        native_output = next((s['output'] for s in snapshots if s.get('chat_id') == chat_id and s.get('message_id') == message_id), None)
+        if native_output is None and is_saved_chat_id(chat_id):
+            message = await Chats.get_message_by_id_and_message_id(chat_id, message_id)
+            native_output = (message or {}).get('output', [])
+        artifacts = []
+        for item in native_output or ():
+            if item.get('type') != 'function_call_output' or item.get('call_id') not in ids or item.get('status') != 'completed':
+                continue
+            artifacts.extend(item.get('files') or [])
+            artifacts.extend(({'type': 'embed', 'content': embed} for embed in item.get('embeds') or []))
+        return artifacts
+
     async def file(self, file_id, user):
         import asyncio
         from pathlib import Path
@@ -3809,7 +3745,12 @@ class OWUIAdapter:
             trace = trusted_routing_trace(message, chat_id, message.get('id'), WEBUI_SECRET_KEY)
             if trace:
                 state.setdefault('saved_call_ids', {})[trace['request_id']] = trace.get('call_ids', {})
-                result.extend((stage['assignment'] for stage in trace.get('stages', ())))
+                for stage in trace.get('stages', ()):
+                    assignment = stage['assignment']
+                    result.append(assignment)
+                    if stage.get('result'):
+                        key = context_handoff_key(assignment['receipt'])
+                        state.setdefault('saved_stage_results', {})[key] = stage['result']['result']
         return result
 
     def stage_approval(self, request, state):
@@ -4055,6 +3996,189 @@ class OWUIAdapter:
             raise provider_error(response or 'Provider returned no response')
         return response
 
+# Source: stage_response
+"""Keep a specialist's public stream open through the Router's private decision."""
+import asyncio
+from contextlib import aclosing
+import json
+import re
+
+async def stage_events(response):
+    if isinstance(response, dict):
+        if 'output' in response and response.get('status') == 'completed':
+            yield {'type': 'response.completed', 'response': response}
+        else:
+            yield response
+        return
+    stream = response.body_iterator
+    framer = StreamLines()
+    try:
+        async for chunk in stream:
+            for line in framer.feed(chunk):
+                if line.startswith(b'data:') and line[5:].strip() not in (b'', b'[DONE]'):
+                    yield json.loads(line[5:])
+        for line in framer.finish():
+            if line.startswith(b'data:') and line[5:].strip() not in (b'', b'[DONE]'):
+                yield json.loads(line[5:])
+    finally:
+        if hasattr(stream, 'aclose'):
+            await stream.aclose()
+
+def stage_chunk(content='', calls=None, reason=None):
+    delta = {'content': content} if content else {}
+    if calls:
+        delta['tool_calls'] = calls
+    return {'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+
+def stage_sse(event):
+    return 'data: ' + json.dumps(event, ensure_ascii=False) + '\n\n'
+
+def published_stage_result(stage, input_file_ids, native_artifacts=()):
+    text = ''.join(stage.get('public_text', ()))
+    artifacts = list(stage.get('public_artifacts', ()))
+    native_ids = attachment_ids(native_artifacts)
+    for artifact in native_artifacts:
+        if artifact not in artifacts:
+            artifacts.append(artifact)
+        url = artifact.get('url') if isinstance(artifact, dict) else None
+        if isinstance(url, str) and (match := re.fullmatch('/api/v1/files/([a-zA-Z0-9_-]+)(?:/content)?', url)):
+            native_ids.append(match[1])
+    known = set(input_file_ids) | set(stage.get('file_ids', ())) | set(native_ids)
+    linked = re.findall('(?<![\\w./])/?api/v1/files/([a-zA-Z0-9_-]+)(?=/|[)\\s]|$)', text)
+    identifiers = list(dict.fromkeys(attachment_ids(artifacts) + native_ids + linked))
+    if set(identifiers) - known:
+        raise ValueError('Опубликованный файл не подтверждён в этом ходе.')
+    if not text.strip() and (not artifacts):
+        raise ValueError('Специалист завершил этап без результата.')
+    result = {'result': text, 'file_ids': identifiers}
+    if artifacts:
+        result['artifacts'] = artifacts
+    return result
+
+def stage_stream(response, state, *, review, private=False, on_decision=None, on_abort=None):
+    from starlette.responses import StreamingResponse
+
+    async def generate():
+        text = []
+        artifacts = []
+        pending_events = []
+        tools_pending = False
+        outcome = None
+        async with aclosing(stage_events(response)) as events:
+            async for event in events:
+                if state.get('stopped'):
+                    return
+                if outcome != 'failed':
+                    outcome = routing_completion_status(event) or outcome
+                kind = event.get('type', '')
+                choices = event.get('choices') or []
+                if choices:
+                    choice = choices[0]
+                    delta = choice.get('delta') or choice.get('message') or {}
+                    if delta.get('content'):
+                        content = delta['content']
+                        if isinstance(content, str):
+                            text.append(content)
+                        elif isinstance(content, list):
+                            for part in content:
+                                if part.get('type') in {'text', 'output_text'}:
+                                    text.append(part['text'])
+                                else:
+                                    artifacts.append(part)
+                    artifacts.extend(delta.get('files') or [])
+                    calls = delta.get('tool_calls')
+                    if calls:
+                        tools_pending = True
+                        if not private:
+                            pending_events.append(stage_chunk(calls=calls))
+                        delta = {key: value for key, value in delta.items() if key != 'tool_calls'}
+                    if private:
+                        continue
+                    choice = {k: v for k, v in choice.items() if k != 'message'}
+                    event = {**event, 'choices': [{**choice, 'delta': delta, 'finish_reason': None}]}
+                elif (event.get('item') or {}).get('type') == 'function_call' or kind.startswith('response.function_call_'):
+                    tools_pending = True
+                    if not private:
+                        pending_events.append(event)
+                    continue
+                elif kind == 'response.output_text.delta':
+                    text.append(event['delta'])
+                elif kind == 'response.completed':
+                    document = event['response']
+                    if not text:
+                        final_text = ''.join((part['text'] for item in document.get('output', []) for part in item.get('content', []) if part.get('type') == 'output_text'))
+                        text.append(final_text)
+                        if final_text and (not private):
+                            yield stage_sse(stage_chunk(final_text))
+                    tools_pending |= any((item.get('type') == 'function_call' for item in document.get('output', [])))
+                    if tools_pending:
+                        if not private:
+                            pending_events.append(event)
+                    continue
+                if not private:
+                    yield stage_sse(event)
+        if state.get('stopped'):
+            return
+        if outcome not in {'completed', 'tools_pending'} or (tools_pending and outcome != 'tools_pending'):
+            raise ValueError('Этап прерван до завершения ответа.')
+        if not private:
+            stage = state['stages'][-1]
+            stage.setdefault('public_text', []).extend(text)
+            stage.setdefault('public_artifacts', []).extend(artifacts)
+        if private and outcome == 'tools_pending':
+            if state.get('review_tools_disabled'):
+                raise ValueError('Лимит инструментов исчерпан. Оставшееся действие не выполнено.')
+            calls = [c for c in state['audit'] if c['generation'] == state['generation']]
+            if len(calls) != 1 or calls[0]['name'] not in {'read_routing_profile', 'lite_delegate'}:
+                raise ValueError('Недопустимый управляющий вызов Router.')
+            call = calls[0]
+            yield stage_sse(stage_chunk(calls=[{'index': 0, 'type': 'function', 'id': call['id'], 'function': {'name': call['name'], 'arguments': json.dumps(call['arguments'], ensure_ascii=False)}}], reason='tool_calls'))
+        elif tools_pending and outcome == 'tools_pending':
+            for event in pending_events:
+                yield stage_sse(event)
+            yield stage_sse(stage_chunk(reason='tool_calls'))
+        elif outcome != 'completed':
+            raise ValueError('Этап прерван до завершения ответа.')
+        elif private:
+            try:
+                decision = json.loads(''.join(text))
+            except ValueError as error:
+                raise ValueError('Router не вернул корректное решение о завершении запроса.') from error
+            if not isinstance(decision, dict):
+                raise ValueError('Некорректное решение Router.')
+            blocked = decision.get('decision') == 'blocked' and isinstance(decision.get('message'), str)
+            if decision != {'decision': 'finish'} and (not (blocked and decision['message'].strip())):
+                raise ValueError('Router не подтвердил исход запроса.')
+            if on_decision:
+                await on_decision(decision)
+            if state.get('stopped'):
+                return
+            if blocked:
+                yield stage_sse(stage_chunk('\n\n' + decision['message']))
+            yield stage_sse(stage_chunk(reason='stop'))
+        else:
+            decision = await review()
+            async with aclosing(decision.body_iterator) as continuation:
+                async for chunk in continuation:
+                    yield chunk
+            return
+        yield 'data: [DONE]\n\n'
+
+    async def guarded():
+        try:
+            async with aclosing(generate()) as stream:
+                async for chunk in stream:
+                    yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            if on_abort:
+                await on_abort('cancelled')
+            raise
+        except Exception:
+            if on_abort:
+                await on_abort('failed')
+            raise
+    return StreamingResponse(guarded(), media_type='text/event-stream')
+
 # Source: entrypoints.lite_handoff_router
 """Public pipe; continuations remain in OWUI's native tool loop."""
 import asyncio
@@ -4072,6 +4196,10 @@ class Pipe:
         adapter = OWUIAdapter()
         user = await adapter.user(__user__['id'])
         state = require(__request__, __metadata__, user.id)
+        if state.get('phase') == 'finished' or state.get('stopped'):
+            raise ValueError('Этот запрос уже завершён.')
+        if state.get('phase') == 'preparing':
+            raise ValueError('Передача уже выполняется.')
         state['router_llm'] = self.valves.orchestrator_model_id
         messages = body.get('messages', [])
         final_instruction = None
@@ -4084,18 +4212,16 @@ class Pipe:
         transition = confirmed_transition(state, state['source'])
         stages = state.get('stages', [])
         if transition:
+            state['phase'] = 'preparing'
             args = transition['arguments']
-            if transition['name'] == 'lite_delegate':
-                target = args['agent_id']
-                state['stages'] = [*stages, {'agent_id': target, 'stage': len(stages) + 1, 'mode': args.get('mode', 'final'), 'objective': args.get('objective'), 'assignment': transition, 'file_ids': []}]
-            else:
-                target = None
-                state['stages'] = [*stages[:-1], {**stages[-1], 'returned': transition}]
+            target = args['agent_id']
+            state['stages'] = [*stages, {'agent_id': target, 'stage': len(stages) + 1, 'objective': args.get('objective'), 'assignment': transition, 'file_ids': []}]
         events = {'__event_emitter__': __event_emitter__, '__event_call__': __event_call__, '__oauth_token__': __oauth_token__}
         try:
             completion = await prepare_execution(adapter, __request__, body, user, __metadata__, state, events, target, final_instruction=final_instruction)
         except BaseException:
             if transition:
+                state['phase'] = 'router'
                 state['stages'] = stages
                 state.pop('transition', None)
             raise
@@ -4110,7 +4236,47 @@ class Pipe:
                 label = 'Передача: ' + state['registry'][target].get('agent_name', target) if target else 'Результат этапа возвращён Router'
                 await __event_emitter__({'type': 'status', 'data': {'action': 'handoff', 'description': label, 'done': True}})
         try:
-            return await completion.complete()
+            response = await completion.complete()
+            if not body.get('stream') or not state.get('stages'):
+                return response
+            stage = state['stages'][-1]
+
+            async def close(decision):
+                if state['stages'][-1] is not stage or state.get('stopped') or stage.get('decision'):
+                    raise ValueError('Этот запрос уже завершён.')
+                stage['decision'] = decision
+                state['phase'] = 'finished'
+                await record_routing_event(adapter, state, user, 'decision', decision['decision'])
+
+            async def review():
+                if state['active_agent'] != target or state.get('stopped') or stage.get('result') or (state['stages'][-1] is not stage):
+                    raise ValueError('Этот этап уже закрыт.')
+                inputs = list(state.get('input_file_ids', ()))
+                for earlier in state['stages'][:-1]:
+                    inputs.extend(earlier.get('result', {}).get('file_ids', ()))
+                state['active_agent'] = None
+                artifacts = await adapter.stage_artifacts(__request__, state, __metadata__, stage)
+                result = published_stage_result(stage, inputs, artifacts)
+                for file_id in result['file_ids']:
+                    await adapter.file(file_id, user)
+                stage['result'] = result
+                stage.pop('public_text', None)
+                stage.pop('public_artifacts', None)
+                state['review_tools_disabled'] = body.get('tool_choice') == 'none'
+                state['phase'] = 'router'
+                await record_routing_event(adapter, state, user, 'stage', 'completed', target)
+                router = await prepare_execution(adapter, __request__, body, user, __metadata__, state, events, None, final_instruction=final_instruction)
+                return stage_stream(await router.complete(), state, review=None, private=True, on_decision=close)
+
+            async def abort(status):
+                if state.get('phase') == 'finished' or state.get('stopped'):
+                    return
+                state['stopped'] = True
+                if state.get('routing_trace') is not None:
+                    state['routing_trace']['stopped'] = True
+                    state['routing_trace'].pop('approval', None)
+                await record_routing_event(adapter, state, user, 'execution', status, state['active_agent'])
+            return stage_stream(response, state, review=review, private=target is None, on_decision=close, on_abort=abort)
         except asyncio.CancelledError:
             state['stopped'] = True
             if state.get('routing_trace') is not None:

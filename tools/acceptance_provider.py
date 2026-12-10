@@ -49,7 +49,9 @@ async def completion(request: Request):
     if "overflow" in question.lower():
         return JSONResponse({"error": {"message": "Context length exceeded"}}, status_code=400)
     function, args, answer = None, {}, "General answer"
-    if body["model"] == "router-llm" and "profile" in question.lower() and "lite_delegate" in tools:
+    if body["model"] == "router-llm" and any(str(m.get("content")).startswith("[Current handoff stage data]") for m in messages):
+        answer = '{"decision":"finish"}'
+    elif body["model"] == "router-llm" and "profile" in question.lower() and "lite_delegate" in tools:
         enum = tools["lite_delegate"]["parameters"]["properties"]["agent_id"]["enum"]
         target = next((i for i in enum if i.startswith("agent-b") and "profile b" in question.lower()), enum[0])
         has_read = any(c.get("function", {}).get("name") == "read_routing_profile"
@@ -66,7 +68,7 @@ async def completion(request: Request):
                     await asyncio.sleep(0.05)
                 else:
                     return JSONResponse({"error": {"message": "Acceptance handoff gate timed out"}}, status_code=504)
-            function, args = "lite_delegate", {"agent_id": target}
+            function, args = "lite_delegate", {"agent_id": target, "objective": "Answer the profile question"}
     elif body["model"].startswith("specialist"):
         working_skill = None
         for message in messages:
