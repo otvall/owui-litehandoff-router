@@ -333,8 +333,8 @@ class NativeChainTest(unittest.IsolatedAsyncioTestCase):
                               if isinstance(message.get("content"), str)
                               and message["content"].startswith("[Conversation history]\n")]
             self.assertEqual(messages[history_index]["role"], "user")
-            self.assertIn("[Current handoff stage data]", messages[history_index + 1]["content"])
-            self.assertEqual(messages[history_index + 2]["content"], "profile b question")
+            self.assertEqual(messages[history_index + 1]["content"], "profile b question")
+            self.assertIn("[Current handoff stage data]", messages[history_index + 2]["content"])
             self.assertFalse(any(call["function"]["name"] == "historical_agent_turn"
                                  for message in payload["messages"] for call in message.get("tool_calls", ())))
             self.assertNotIn("historical_agent_turn", str(payload["tools"]))

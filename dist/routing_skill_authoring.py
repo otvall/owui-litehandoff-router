@@ -269,7 +269,7 @@ import json
 from pathlib import Path, PurePosixPath
 
 def authoring_template():
-    return '# {{AGENT_NAME}}\n\n## Когда выбирать агента\n\n{{ROUTING_CRITERIA}}\n\n### Примеры подходящих запросов\n\n{{POSITIVE_EXAMPLES}}\n\n## Когда не выбирать этого агента\n\n{{EXCLUSION_CRITERIA}}\n\n### Примеры неподходящих запросов\n\n{{NEGATIVE_EXAMPLES}}\n\n## Ожидаемый результат\n\n{{EXPECTED_RESULT}}\n'
+    return '# {{AGENT_NAME}}\n\n## Когда выбирать агента\n\n{{ROUTING_CRITERIA}}\n\n### Примеры подходящих поручений\n\n{{POSITIVE_EXAMPLES}}\n\n## Когда не выбирать этого агента\n\n{{EXCLUSION_CRITERIA}}\n\n### Примеры неподходящих поручений\n\n{{NEGATIVE_EXAMPLES}}\n\n## Ожидаемый результат поручения\n\n{{EXPECTED_RESULT}}\n'
 
 async def authoring_user(injected):
     from open_webui.models.users import Users

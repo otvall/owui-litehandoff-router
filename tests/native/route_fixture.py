@@ -115,7 +115,7 @@ class Tools:
         await middleware.process_chat_response(response, ctx)
         return ctx
 
-    async def parent(self, question, actor=None):
+    async def parent(self, question, actor=None, *, temporary=False):
         from open_webui.models.chats import Chats, ChatForm
 
         actor = actor or self.user
@@ -123,10 +123,13 @@ class Tools:
         messages = [{"role": "user", "content": "PARENT_EARLIER: FTP-42, 2026-11-01–2026-11-30"},
                     {"role": "assistant", "content": "PARENT_VISIBLE_ANSWER"},
                     {"role": "user", "content": question}]
-        await Chats.insert_new_chat(chat_id, actor.id, ChatForm(chat={"history": {"currentId": mid, "messages": {
-            uid: {"id": uid, "role": "user", "content": question, "childrenIds": [mid]},
-            mid: {"id": mid, "role": "assistant", "content": "", "done": False, "parentId": uid},
-        }}}))
+        if temporary:
+            chat_id = "temporary:route-test:" + chat_id
+        else:
+            await Chats.insert_new_chat(chat_id, actor.id, ChatForm(chat={"history": {"currentId": mid, "messages": {
+                uid: {"id": uid, "role": "user", "content": question, "childrenIds": [mid]},
+                mid: {"id": mid, "role": "assistant", "content": "", "done": False, "parentId": uid},
+            }}}))
         metadata = {"user_id": actor.id, "chat_id": chat_id, "message_id": mid,
                     "session_id": "route-test", "params": {"tool_approval_mode": "full"},
                     "files": [{"id": self.file_id}] if actor.id == self.user.id else []}
@@ -149,7 +152,8 @@ class Tools:
             else:
                 name, args = "lite_delegate", {"agent_id": self.agent, "objective": "Answer the question"}
         elif payload["model"] in (self.agent, getattr(self, "other_agent", None)):
-            question = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            question = next(m["content"] for m in reversed(messages) if m["role"] == "user"
+                            and not str(m["content"]).startswith("[Current handoff stage data]"))
             if "OVERFLOW_ASSIGNMENT" in question:
                 return JSONResponse({"error": {"message": "Agent context length exceeded"}}, status_code=400)
             if not results:

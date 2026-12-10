@@ -47,7 +47,8 @@ async def completion(request: Request):
         if m["role"] == "tool"
     }
     question = str(
-        next(m["content"] for m in reversed(messages) if m["role"] == "user")
+        next(m["content"] for m in reversed(messages) if m["role"] == "user"
+             and not str(m["content"]).startswith("[Current handoff stage data]"))
     )
     key = re.search(r"marker_([a-z0-9]+)", question)
     marker = key.group(1) if key else "default"

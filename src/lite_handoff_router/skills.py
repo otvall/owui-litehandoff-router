@@ -137,6 +137,7 @@ def routing_guidance():
     return (
         "The server-provided list_available_skills result contains the current routing catalog. "
         "It is preloaded context; do not call list_available_skills. "
+        "Keep planning private. In a routing-tool response, emit only the tool call, with no preamble. "
         "Catalog metadata does not establish that you read a routing Skill.\n"
         'When asked about your capabilities (for example, "что ты можешь", "что ты умеешь", '
         'or "which agents are available"), answer directly in the user\'s language and list '
@@ -148,7 +149,8 @@ def routing_guidance():
         "in the current request with read_routing_profile(agent_id=...). Follow next_offset with "
         "the same agent_id until it is null. Reuse a profile already read in this request. "
         "If reading fails, report the limitation and do not delegate to that agent. "
-        "Use the exact agent_id from the same entry in lite_delegate."
+        "Use the exact agent_id from the same entry in lite_delegate. The objective is a direct "
+        "assignment for that specialist alone. Include only the action, input and result for its stage."
     )
 
 

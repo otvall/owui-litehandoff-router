@@ -30,7 +30,8 @@ async def completion(request: Request):
     def real_user(message):
         content = message.get("content")
         image_result = isinstance(content, list) and content and isinstance(content[0], dict) and content[0].get("text") == "Here are the images from the tool results above. Please analyze them."
-        return message.get("role") == "user" and not image_result
+        return (message.get("role") == "user" and not image_result
+                and not str(content).startswith("[Current handoff stage data]"))
     user_index = next((i for i in range(len(messages) - 1, -1, -1) if real_user(messages[i])), -1)
     question = str(messages[user_index].get("content", "")) if user_index >= 0 else ""
     current = messages[user_index + 1:]

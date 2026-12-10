@@ -61,17 +61,25 @@ def delegate_tool(adapter, request, user, metadata, state):
         "spec": {
             "name": "lite_delegate",
             "description": (
-                "Hand off this user request and its current chat to an exact advertised Workspace Model ID. "
-                "Call alone with the exact agent_id and a specific objective for this stage."
+                "Assign the next ready stage of the user's request to one specialist. "
+                "After reading its full routing profile, call this tool alone, with no accompanying text."
             ),
             "parameters": {
                 "type": "object",
                 "additionalProperties": False,
-                "properties": {"agent_id": {
-                    "type": "string",
-                    "description": "Workspace Model ID from the current routing manifest.",
-                    "enum": list(state["registry"]),
-                }, "objective": {"type": "string", "minLength": 1}},
+                "properties": {
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Workspace Model ID from the current routing manifest.",
+                        "enum": list(state["registry"]),
+                    },
+                    "objective": {
+                        "type": "string", "minLength": 1,
+                        "description": "One direct instruction: this specialist's action, relevant input, "
+                                       "and observable outcome. Leave the Router's rationale, later actions, "
+                                       "their conditions and recipients out of this stage's assignment.",
+                    },
+                },
                 "required": ["agent_id", "objective"],
             },
         },

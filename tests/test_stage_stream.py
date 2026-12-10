@@ -41,6 +41,20 @@ class StageStreamTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "прерван"):
                 await self.output(events)
 
+    async def test_blocked_preserves_decision_and_only_publishes_a_new_reason(self):
+        state = {"stages": [{"result": {"result": "Forecast unavailable.\nPlease supply the series."}}]}
+        for reason, should_publish in (("Please supply the series.", False), ("Which recipient?", True), ("", False)):
+            decision = {"decision": "blocked", "message": reason}
+            close = AsyncMock()
+            encoded = json.dumps(decision)
+            if should_publish:
+                encoded = "```json\n" + encoded + "\n```"
+            response = stage_stream(stage_chunk(encoded, reason="stop"), state,
+                                    review=None, private=True, on_decision=close)
+            output = "".join([chunk async for chunk in response.body_iterator])
+            self.assertEqual("content" in output, should_publish)
+            close.assert_awaited_once_with({"decision": "blocked", "message": reason or state["stages"][0]["result"]["result"]})
+
     def test_only_published_files_travel(self):
         stage = {"public_artifacts": [{"type": "file", "id": "visible"}], "file_ids": ["private", "visible"]}
         self.assertEqual(published_stage_result(stage, [])["file_ids"], ["visible"])
@@ -73,6 +87,22 @@ class StageStreamTest(unittest.IsolatedAsyncioTestCase):
                 self.fail("Private response escaped")
         abort.assert_awaited_once_with("failed")
         self.assertEqual(state["stages"][0]["result"]["result"], "731")
+
+    async def test_private_preamble_and_one_explicit_decision(self):
+        finish = '{"decision":"finish"}'
+        state = {"stages": [{}]}
+        close = AsyncMock()
+        response = stage_stream(stage_chunk("Private preamble.\n\n" + finish, reason="stop"), state,
+                                review=None, private=True, on_decision=close)
+        output = "".join([chunk async for chunk in response.body_iterator])
+        close.assert_awaited_once_with({"decision": "finish"})
+        self.assertNotIn("preamble", output)
+        self.assertNotIn("decision", output)
+        for invalid in (finish + "\n" + finish, "[" + finish + "]", finish + " trailing text"):
+            response = stage_stream(stage_chunk(invalid, reason="stop"), state, review=None, private=True)
+            with self.assertRaisesRegex(ValueError, "решение"):
+                async for _ in response.body_iterator:
+                    pass
 
     async def test_stop_while_waiting_for_private_decision(self):
         import asyncio

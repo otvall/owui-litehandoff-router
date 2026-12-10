@@ -43,6 +43,27 @@ def stage_sse(event):
     return "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
 
 
+def parse_stage_decision(content):
+    """Read one explicit terminal JSON object; the private preamble is never published."""
+    raw = content.strip()
+    prefix, opening, rest = raw.partition("{")
+    invalid = "Router не вернул корректное решение о завершении запроса."
+    if not opening or raw.startswith(("[", '"')) or "}" in prefix:
+        raise ValueError(invalid)
+    document = opening + rest
+    if re.search(r"```(?:json)?\s*$", prefix, flags=re.IGNORECASE):
+        if not document.endswith("```"):
+            raise ValueError(invalid)
+        document = document[:-3]
+    try:
+        decision = json.loads(document)
+    except ValueError as error:
+        raise ValueError(invalid) from error
+    if not isinstance(decision, dict):
+        raise ValueError("Некорректное решение Router.")
+    return decision
+
+
 def published_stage_result(stage, input_file_ids, native_artifacts=()):
     text = "".join(stage.get("public_text", ()))
     artifacts = list(stage.get("public_artifacts", ()))
@@ -154,13 +175,11 @@ def stage_stream(response, state, *, review, private=False, on_decision=None, on
         elif outcome != "completed":
             raise ValueError("Этап прерван до завершения ответа.")
         elif private:
-            try:
-                decision = json.loads("".join(text))
-            except ValueError as error:
-                raise ValueError("Router не вернул корректное решение о завершении запроса.") from error
-            if not isinstance(decision, dict):
-                raise ValueError("Некорректное решение Router.")
+            decision = parse_stage_decision("".join(text))
             blocked = decision.get("decision") == "blocked" and isinstance(decision.get("message"), str)
+            published = state["stages"][-1].get("result", {}).get("result", "") if blocked else ""
+            if blocked and decision["message"] == "" and published.strip():
+                decision["message"] = published.strip()
             if decision != {"decision": "finish"} and not (blocked and decision["message"].strip()):
                 raise ValueError("Router не подтвердил исход запроса.")
             if on_decision:
@@ -168,7 +187,9 @@ def stage_stream(response, state, *, review, private=False, on_decision=None, on
             if state.get("stopped"):
                 return
             if blocked:
-                yield stage_sse(stage_chunk("\n\n" + decision["message"]))
+                message = decision["message"].strip()
+                if message != published.strip() and message not in (line.strip() for line in published.splitlines()):
+                    yield stage_sse(stage_chunk("\n\n" + message))
             yield stage_sse(stage_chunk(reason="stop"))
         else:
             decision = await review()

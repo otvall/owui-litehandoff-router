@@ -134,11 +134,12 @@ class SequentialHandoffsTest(NativeRouteFixture):
             params={}, meta={"toolIds": [tool_id]}), self.user.id)
         self.app.state.MODELS[mailbox] = {"id": mailbox, "owned_by": "openai", "info": row.model_dump()}
         self.preparation_source.AGENTS[mailbox] = self.route
-        for limit, send in ((5, True), (5, False), (1, True), (1, False)):
+        for limit, send, temporary in ((5, True, False), (5, False, False), (1, True, False),
+                                       (1, False, False), (5, True, True)):
             self.app.state.sent = []
             self.preparation.valves.max_handoffs_per_turn = limit
             question = "forecast then email" if send else "forecast only"
-            body, metadata = await self.parent(question)
+            body, metadata = await self.parent(question, temporary=temporary)
             owners = []
 
             async def provider(request, form_data, user):
@@ -149,7 +150,20 @@ class SequentialHandoffsTest(NativeRouteFixture):
                 results = packet.get("results", [])
                 text = ""
                 name = None
+                systems = "\n".join(m["content"] for m in form_data["messages"] if m["role"] == "system")
+                schemas = {tool["function"]["name"]: tool["function"] for tool in form_data.get("tools", [])}
+                self.assertTrue({"create_tasks", "update_task"}.isdisjoint(schemas))
                 if owner == self.router_llm:
+                    self.assertIn("Follow next_offset", systems)
+                    delegate = schemas["lite_delegate"]["parameters"]
+                    self.assertEqual(delegate["required"], ["agent_id", "objective"])
+                    self.assertIn("outcome", delegate["properties"]["objective"]["description"])
+                    if results:
+                        self.assertIn("published evidence", systems)
+                        if len(results) == limit:
+                            self.assertEqual(form_data["response_format"], {"type": "json_object"})
+                        self.assertIn('{"decision":"finish"}', systems)
+                        self.assertIn('{"decision":"blocked"', systems)
                     if not results:
                         name, args = "lite_delegate", {"agent_id": self.agent, "objective": "forecast"}
                     elif send and len(results) == 1 and limit > 1:
@@ -159,6 +173,11 @@ class SequentialHandoffsTest(NativeRouteFixture):
                     else:
                         text = '{"decision":"finish"}'
                 elif owner == self.agent:
+                    self.assertEqual(packet["objective"], "forecast")
+                    latest_user = next(m for m in reversed(form_data["messages"]) if m["role"] == "user")
+                    self.assertTrue(latest_user["content"].startswith("[Current handoff stage data]"))
+                    self.assertIn("Your assignment is the objective", systems)
+                    self.assertNotIn("PRIVATE ROUTER CONTROL", systems)
                     text = "forecast marker 731"
                 elif not self.app.state.sent:
                     self.assertEqual(results[0]["result"], "forecast marker 731")
@@ -183,6 +202,7 @@ class SequentialHandoffsTest(NativeRouteFixture):
                              for p in item["content"])
             self.assertEqual(public.count("forecast marker 731"), 1)
             self.assertNotIn("decision", public)
+            self.assertNotIn("chat:message:tasks", [event.get("type") for event in self.events])
             self.assertEqual(self.app.state.sent, ["forecast marker 731"] if send and limit > 1 else [])
             self.assertEqual("limit reached" in public, send and limit == 1)
             self.assertEqual(owners[-1], self.router_llm)
