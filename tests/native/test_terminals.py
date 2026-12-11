@@ -1,4 +1,4 @@
-"""Native terminal integration contracts on unchanged OWUI 0.13.5."""
+"""Native terminal integration contracts on OWUI 0.14.0."""
 
 import asyncio
 from copy import deepcopy
@@ -56,7 +56,8 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
             for n in ("run_command","read_file","display_file","read_user_terminal","send_user_terminal_input")]}
         self.previous=await Config.get("machines.connections",[])
         await Config.upsert({"machines.connections":[self.connection]})
-        self.patches=[patch("open_webui.utils.tools.get_machines",AsyncMock(side_effect=lambda r:[self.data])),
+        self.patches=[patch("open_webui.utils.machines.tunnel.get_tunnel", AsyncMock(return_value=None)),
+                      patch("open_webui.utils.tools.get_machines",AsyncMock(side_effect=lambda r:[self.data])),
                       patch("open_webui.utils.tools.get_machine_cwd",AsyncMock(return_value="/workspace")),
                       patch("open_webui.utils.tools.get_machine_system_prompt",AsyncMock(return_value="TERMINAL_GUIDE"))]
         for p in self.patches: p.start()
@@ -70,10 +71,16 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         from open_webui.models.config import Config
         await Config.upsert({"machines.connections":[self.connection]})
 
+    async def saved_chat(self, actor):
+        from open_webui.models.chats import ChatForm, Chats
+        identifier = str(uuid4())
+        await Chats.insert_new_chat(identifier, actor.id, ChatForm(chat={"title": "Machine contract"}))
+        return identifier
+
     async def load(self,actor=None,request=None,chat_id=None):
         actor=actor or self.one
         return await self.adapter.terminal_tools(request or self.request,self.identifier,self.owner,{
-            "__user__":actor.model_dump(),"__metadata__":{"chat_id":chat_id or str(uuid4()),"message_id":"message"}})
+            "__user__":actor.model_dump(),"__metadata__":{"chat_id":chat_id or await self.saved_chat(actor),"message_id":"message"}})
 
     async def test_owner_acl_groups_and_server_only_specs(self):
         from open_webui.models.groups import Groups,GroupForm
@@ -126,7 +133,7 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         from open_webui.utils.middleware import build_machine_file_tool_result
 
         self.connection["forward_cookies"]=True
-        self.connection["headers"]={"x-user-id":"forged","X-Session-Id":"forged","X-Terminal-Context-Id":"forged","x-machine-context-id":"forged"}
+        self.connection["headers"]={"x-user-id":"forged","x-CHAT-Id":"forged","x-fOLder-id":"forged","X-Session-Id":"forged","X-Terminal-Context-Id":"forged","x-machine-context-id":"forged"}
         seen=[]
         async def transport(**kwargs):
             seen.append(kwargs)
@@ -137,7 +144,7 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
             async def run(actor):
                 request=Request({"type":"http","app":self.app,"headers":[(b"cookie",("fixture="+actor.id).encode())]})
                 request.state.token=SimpleNamespace(credentials="session-"+actor.id)
-                chat_id=str(uuid4())
+                chat_id=await self.saved_chat(actor)
                 loaded,_=await self.load(actor,request,chat_id)
                 await loaded["run_command"]["callable"](command="marker")
                 result=await loaded["display_file"]["callable"](path="/workspace/result.txt",page=2)
@@ -147,6 +154,8 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
                 calls=[c for c in seen if c["headers"]["X-User-Id"]==actor.id][-2:]
                 for call in calls:
                     self.assertEqual(call["headers"]["X-Session-Id"],chat_id)
+                    self.assertEqual(call["headers"]["X-Chat-Id"],chat_id)
+                    self.assertNotIn("forged",call["headers"].values())
                     self.assertNotIn("X-Terminal-Context-Id",call["headers"])
                     self.assertNotIn("x-machine-context-id",call["headers"])
                     self.assertEqual(call["cookies"],{"fixture":actor.id})
@@ -201,11 +210,57 @@ class NativeTerminalAdapterTest(unittest.IsolatedAsyncioTestCase):
         row=await Models.insert_new_model(form,self.owner.id)
         await AccessGrants.grant_access("model",identifier,"user",self.one.id,"read")
         self.app.state.MODELS={identifier:{"id":identifier,"owned_by":"openai","info":row.model_dump()}}
-        metadata={"chat_id":chat_id or str(uuid4()),"message_id":"message"}
+        metadata={"chat_id":chat_id or await self.saved_chat(self.one),"message_id":"message"}
         body={"model":"router","messages":[{"role":"user","content":"test"}]}
         state=begin(self.request,body,metadata,self.one.id,{},[],[],[])
         result=await prepare_model(self.adapter,self.request,body,self.one,metadata,state,"llm",{},target=identifier)
         return identifier,form,result
+
+    async def test_shared_folder_and_tunnel_follow_the_execution_user(self):
+        from fastapi import HTTPException
+        from open_webui.models.chats import Chats
+        from open_webui.models.folders import Folders, FolderForm
+        from open_webui.utils import tools
+
+        cid = await self.saved_chat(self.one)
+        folder = await Folders.insert_new_folder(self.one.id, FolderForm(name="Project", data={
+            "machine_id": self.identifier, "working_directory": "/project"}))
+        await Chats.update_chat_folder_id_by_id_and_user_id(cid, self.one.id, folder.id)
+        with patch("open_webui.utils.machines.tunnel.get_tunnel", AsyncMock(return_value=None)) as tunnel, \
+                patch.object(tools, "execute_tool_server", AsyncMock()) as execute:
+            loaded, _ = await self.load(chat_id=cid)
+            tunnel.assert_not_awaited()
+            await loaded["run_command"]["callable"](command="pwd")
+            headers = execute.await_args.kwargs["headers"]
+            self.assertEqual(headers["X-Folder-Id"], folder.id)
+            self.assertEqual(headers["X-Workspace-Directory"], "/project")
+            self.assertEqual(headers["X-Chat-Id"], cid)
+            self.connection["config"]["access_grants"].append({
+                "principal_type": "user", "principal_id": self.one.id, "permission": "read"})
+            await self.save()
+            await self.load(chat_id=cid)
+            self.assertEqual(tunnel.await_args.args[1].id, self.one.id)
+            foreign = await self.saved_chat(self.two)
+            with self.assertRaises(HTTPException):
+                await self.load(chat_id=foreign)
+            other = await Folders.insert_new_folder(self.one.id, FolderForm(name="Other", data={"machine_id":"other"}))
+            await Chats.update_chat_folder_id_by_id_and_user_id(cid, self.one.id, other.id)
+            with self.assertRaises(HTTPException) as conflict:
+                await loaded["run_command"]["callable"](command="pwd")
+            self.assertEqual(conflict.exception.status_code, 409)
+            execute.assert_awaited_once()
+
+    async def test_tether_personal_connection_keeps_its_owner(self):
+        from open_webui.utils import machines
+        from open_webui.utils import tether
+        identifier = "tether:" + self.identifier
+        connection = {**self.connection, "id": identifier, "owner_id": self.owner.id}
+        with patch.object(tether, "get_machine_connections", AsyncMock(return_value=[connection])), \
+                patch.object(machines, "find_machine_connection", AsyncMock()) as native:
+            self.assertEqual(await self.adapter.terminal_access(self.request, identifier, self.owner), connection)
+            with self.assertRaisesRegex(ValueError, "Personal machine"):
+                await self.adapter.terminal_server(self.request, identifier, self.owner, self.one, {})
+            native.assert_not_awaited()
 
     async def test_native_refresh_preserves_terminal_scope_and_actor(self):
         from open_webui.models.models import Models

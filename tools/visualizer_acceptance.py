@@ -21,9 +21,9 @@ def transport():
 
 def disposable():
     assert ROOT == Path("/tmp/lhr-terminal-gate"), "Use the disposable container directory"
-    assert os.environ.get("LHR_DISPOSABLE_INSTANCE") == "lhr-single-route-managed-0135"
+    assert os.environ.get("LHR_DISPOSABLE_INSTANCE") == "lhr-single-route-managed-0140"
     gate = transport()
-    assert gate.api("/api/version")["version"] == "0.13.5"
+    assert gate.api("/api/version")["version"] == "0.14.0"
     return gate
 
 

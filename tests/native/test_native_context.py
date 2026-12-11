@@ -230,6 +230,32 @@ class NativeContextTest(context.NativeRouteFixture):
         model["info"]["meta"]["knowledge"] = []
         self.assertEqual(await adapter.native_context_policy(self.request, metadata, state, model, actor), {})
 
+    async def test_knowledge_files_and_notes_follow_actor_and_target(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from uuid import uuid4
+        from open_webui.models.auths import Auths
+        from open_webui.models.files import FileForm, Files
+        from open_webui.models.notes import NoteForm, Notes
+        actor = await Auths.insert_new_auth(uuid4().hex + "@context.test", "synthetic", "Actor", role="user")
+        with TemporaryDirectory() as directory:
+            entries = []
+            for owner in (actor, self.user):
+                path = Path(directory) / (owner.id + ".txt")
+                path.write_text("fixture")
+                file = await Files.insert_new_file(owner.id, FileForm(id=str(uuid4()), filename=path.name, path=str(path)))
+                note = await Notes.insert_new_note(owner.id, NoteForm(title="Private", access_grants=[]))
+                entries.extend([{"type": "file", "id": file.id}, {"type": "note", "id": note.id}])
+            catalog = "<attached_knowledge>" + "".join(
+                f'<knowledge type="{item["type"]}" id="{item["id"]}" source="model"/>' for item in entries
+            ) + "</attached_knowledge>"
+            adapter, metadata, state = await self.attest("list_attached_knowledge", catalog, actor)
+            for attached in (entries, entries[1:]):
+                model = {"info": {"user_id": self.user.id, "meta": {"knowledge": attached}}}
+                allowed = str(await adapter.native_context_policy(self.request, metadata, state, model, actor))
+                for item in entries:
+                    self.assertEqual(item["id"] in allowed, item in attached and item in entries[:2])
+
     async def test_user_memory_permission_is_rechecked_without_owner_fallback(self):
         from open_webui.models.config import Config
         from open_webui.models.auths import Auths
@@ -275,6 +301,35 @@ class NativeContextTest(context.NativeRouteFixture):
             metadata["features"]["memory"] = False
             self.assertEqual(await adapter.native_resume_context(self.request, metadata, state, self.user), [])
             self.assertEqual(reader.await_count, 1)
+
+    async def test_approval_memory_matches_saved_folder_recall(self):
+        from open_webui.models.chats import Chats
+        from open_webui.models.folders import Folders, FolderForm
+        from open_webui.models.memories import Memories
+        from open_webui.utils.memory import get_memory_folder
+        from open_webui.utils.middleware import preload_memory
+        from lite_handoff_router.owui_adapter import OWUIAdapter
+
+        _, metadata = await self.parent("Recall the memory contract marker")
+        state = self.request.scope["lite_handoff_router"]
+        user = self.user
+        folders = [await Folders.insert_new_folder(user.id, FolderForm(name=name, data={"memory": "folder"}))
+                   for name in ("A", "B")]
+        markers = ["AccountMarker", "AlphaMarker", "BetaMarker"]
+        for marker, folder in zip(markers, [None, *folders]):
+            await Memories.insert_new_memory(user.id, marker, memory_type="user", folder_id=folder.id if folder else None)
+        model = self.app.state.MODELS[self.router]
+        metadata.update(features={"memory": True}, assistant_message_id=state["message_id"],
+                        tool_approval_resume="tools", model=model)
+        self.request.state.tool_approval_resume = (state["chat_id"], state["message_id"], "tools")
+        for folder, expected in ((folders[0], markers[1]), (None, markers[0])):
+            await Chats.update_chat_folder_id_by_id_and_user_id(state["chat_id"], user.id, folder.id if folder else None)
+            initial = await preload_memory(self.request, state["source"], user, model, await get_memory_folder(user, metadata))
+            resumed = await OWUIAdapter().native_resume_context(self.request, metadata, state, user)
+            for value in (initial, resumed):
+                self.assertIn(expected, str(value))
+                for other in set(markers) - {expected}:
+                    self.assertNotIn(other, str(value))
 
     async def test_destination_inlet_cannot_change_attested_memory(self):
         from open_webui.models.models import Models

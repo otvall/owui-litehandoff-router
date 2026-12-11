@@ -131,6 +131,29 @@ class Tools:
         return await prepare_model(self.adapter, request, body, actor, metadata_draft(metadata), state,
                                    "test-llm", {}, target=agent if target else None)
 
+    async def test_warm_workspace_tool_switches_sandbox_and_preserves_user_valves(self):
+        from open_webui.models.config import Config
+        from open_webui.utils.plugin import get_tools_cache
+        config = await Config.get_many("tools.sandbox.enable", "tools.sandbox.engine")
+        identifier = self.tool_ids[1]
+        args = {"__user__": self.one.model_dump(), "__messages__": [], "__files__": []}
+        async def load():
+            return (await self.adapter.tools(self.request, [identifier], self.agent_owner, args))["identity"]["callable"]
+        try:
+            await Config.upsert({"tools.sandbox.enable": False})
+            await load()
+            first = get_tools_cache(self.request)[identifier]
+            await Config.upsert({"tools.sandbox.enable": True, "tools.sandbox.engine": "monty"})
+            current = await load()
+            self.assertIsNot(get_tools_cache(self.request)[identifier], first)
+            self.assertEqual(json.loads(await current())["region"], self.one.name)
+            await Config.upsert({"tools.sandbox.engine": "fixture-unavailable"})
+            with self.assertRaisesRegex(RuntimeError, "Unknown tool sandbox engine"):
+                await load()
+            self.assertNotIn(identifier, get_tools_cache(self.request))
+        finally:
+            await Config.upsert(config)
+
     async def assert_private(self, actor):
         from open_webui.utils.tools import get_tools
         from open_webui.routers.skills import get_skill_by_id
@@ -306,19 +329,29 @@ class Tools:
 
         server_id = "private-server-"+self.suffix
         connection = {"type":"mcp","info":{"id":server_id},"url":"http://127.0.0.1/unused",
-                      "auth_type":"oauth_2.1","config":{"enable":True,"access_grants":[{
+                      "auth_type":"oauth_2.1","headers":{"aUthOrization":"Bearer configured-fixture"},"config":{"enable":True,"access_grants":[{
                           "principal_type":"user","principal_id":self.agent_owner.id,"permission":"read"}]}}
         previous = await Config.get("tool_server.connections",[])
         seen=[]
 
         class Client:
             def __init__(self,**kwargs): pass
-            async def connect(self,**kwargs): seen.append(kwargs["headers"])
+            async def connect(self, **kwargs):
+                import httpx2
+                request = httpx2.Request("POST", "http://fixture.invalid/mcp")
+                flow = kwargs["auth"].async_auth_flow(request)
+                try:
+                    first = await anext(flow)
+                    seen.append(dict(first.headers))
+                    retry = await flow.asend(httpx2.Response(401, request=first))
+                    seen.append(dict(retry.headers))
+                finally:
+                    await flow.aclose()
             async def list_tool_specs(self): return [{"name":"identity"}]
             async def disconnect(self): pass
 
         async def token(user_id, server_id, *, force_refresh=False):
-            return {"access_token":"fixture-"+user_id} if user_id != self.two.id else None
+            return {"access_token":"fixture-"+user_id+("-new" if force_refresh else "")} if user_id != self.two.id else None
 
         oauth = AsyncMock(side_effect=token)
         self.app.state.oauth_client_manager = SimpleNamespace(get_oauth_token=oauth)
@@ -328,15 +361,16 @@ class Tools:
                 with self.assertRaisesRegex(ValueError,"denied"):
                     await self.adapter.mcp_access(server_id,self.one)
                 await self.adapter.connect_mcp(self.request,server_id,self.agent_owner,{"__user__":self.one.model_dump()})
-                self.assertEqual(seen[0]["Authorization"],"Bearer fixture-"+self.one.id)
+                self.assertEqual(seen[0]["authorization"],"Bearer fixture-"+self.one.id)
                 self.assertIn(self.one.id,seen[0].values())
                 self.assertNotIn(self.agent_owner.id,seen[0].values())
                 with self.assertRaises(Exception) as missing:
                     await self.adapter.connect_mcp(self.request,server_id,self.agent_owner,{"__user__":self.two.model_dump()})
                 self.assertEqual(missing.exception.status_code,401)
-                self.assertEqual([call.args[0] for call in oauth.await_args_list],[self.one.id,self.two.id])
+                self.assertEqual(seen[1]["authorization"], "Bearer fixture-"+self.one.id+"-new")
+                self.assertEqual({call.args[0] for call in oauth.await_args_list},{self.one.id,self.two.id})
 
-                connection = {**connection,"type":"openapi"}
+                connection = {**connection,"type":"openapi","headers":{}}
                 await Config.upsert({"tool_server.connections":[connection]})
                 data = {"id":server_id,"idx":0,"url":connection["url"],"specs":[{
                     "name":"identity","parameters":{"type":"object","properties":{}}}]}

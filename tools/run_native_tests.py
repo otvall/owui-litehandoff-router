@@ -1,4 +1,4 @@
-"""Isolated contracts for the supported Open WebUI 0.13.5 release."""
+"""Isolated contracts for the supported Open WebUI 0.14.0 release."""
 
 import argparse
 from pathlib import Path
@@ -21,8 +21,8 @@ def main():
     # Native startup/config owns migrations. Initialize it before fixture writes.
     from open_webui import config as native_config
 
-    if VERSION != "0.13.5":
-        parser.error(f"Native suite requires Open WebUI 0.13.5, found {VERSION}")
+    if VERSION != "0.14.0":
+        parser.error(f"Native suite requires Open WebUI 0.14.0, found {VERSION}")
     print(f"Native installed={VERSION} suite={args.suite}", flush=True)
     suite = unittest.TestSuite()
     suite.addTests(unittest.TestLoader().discover(str(ROOT / "tests/native_common")))

@@ -1,7 +1,7 @@
 """Disposable native proof for owner authorization and execution-user identity.
 
 Checks the product adapter against real private resources and MCP transport.
-Run with the project's OWUI 0.13.5 virtualenv; it uses its own SQLite database
+Run with the project's OWUI 0.14.0 environment; it uses its own SQLite database
 and an ephemeral loopback MCP endpoint, never the running OWUI database.
 """
 
@@ -72,7 +72,7 @@ class Tools:
                 meta={"toolIds":[tool_id],"skillIds":[skill_id]}), owner.id)
     app = FastAPI()
     app.state.MODELS = {model_id:{"id":model_id,"owned_by":"openai","info":row.model_dump()}}
-    request = Request({"type":"http","app":app,"headers":[]})
+    request = Request({"type":"http","app":app,"headers":[(b"cookie", b"oauth_session_id=fixture")]})
     adapter = OWUIAdapter()
     for user in (one, two):
         await AccessGrants.grant_access("model", model_id, "user", user.id, "read")
@@ -99,9 +99,14 @@ class Tools:
 
     mcp = MCPServer("Resource identity")
 
+    executed = []
+    stale = set()
+    rejected = []
+
     @mcp.tool()
     async def identity(ctx: Context) -> str:
         headers = dict(ctx.request_context.request.headers)
+        executed.append(headers.get("x-openwebui-user-id"))
         return json.dumps({"auth":headers.get("authorization"),"user":headers.get("x-openwebui-user-id")})
 
     mcp_app = mcp.streamable_http_app(streamable_http_path="/", stateless_http=True, json_response=True)
@@ -115,7 +120,19 @@ class Tools:
     sock = socket.socket()
     sock.bind(("127.0.0.1",0))
     port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(mcp_app, log_level="error", lifespan="on"))
+    async def authenticated(scope, receive, send):
+        if scope["type"] == "http":
+            from starlette.responses import Response
+            headers = dict(scope["headers"])
+            actor = headers.get(b"x-openwebui-user-id", b"").decode()
+            if headers.get(b"authorization", b"").startswith(b"Bearer stale-"):
+                rejected.append(actor)
+                if auth_type == "system_oauth":
+                    stale.discard(actor)  # SSO rotates the user's token between requests.
+                return await Response(status_code=401)(scope, receive, send)
+        return await mcp_app(scope, receive, send)
+
+    server = uvicorn.Server(uvicorn.Config(authenticated, log_level="error", lifespan="on"))
     serving = asyncio.create_task(server.serve(sockets=[sock]))
     while not server.started:
         await asyncio.sleep(.02)
@@ -124,29 +141,37 @@ class Tools:
         allowed = {one.id,two.id,owner.id}
 
         async def get_oauth_token(self, user_id, server_id, *, force_refresh=False):
-            return {"access_token":"fixture-token-" + user_id} if user_id in self.allowed else None
+            if force_refresh:
+                stale.discard(user_id)
+            prefix = "stale-" if user_id in stale else "fixture-token-"
+            return {"access_token": prefix + user_id} if user_id in self.allowed else None
 
     app.state.oauth_client_manager = OAuth()
+    app.state.oauth_manager = app.state.oauth_client_manager
     previous = await Config.get("tool_server.connections", [])
     try:
-        await Config.upsert({"tool_server.connections":[{"type":"mcp","info":{"id":"resource-gate"},
-            "url":f"http://127.0.0.1:{port}/","auth_type":"oauth_2.1","config":{"enable":True,
-            "access_grants":[{"principal_type":"user","principal_id":owner.id,"permission":"read"}]}}]})
-        for actor in (one,two):
-            try:
-                await adapter.mcp_access("resource-gate",actor)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("MCP unexpectedly directly accessible")
-            client,specs = await private_mcp(request,"resource-gate",owner,actor,{})
-            try:
-                assert specs
-                result = await client.call_tool("identity",function_args={})
-                text = next(c["text"] for c in result if c.get("type") == "text")
-                assert json.loads(text) == {"auth":"Bearer fixture-token-"+actor.id,"user":actor.id}, text
-            finally:
-                await client.disconnect()
+        for auth_type in ("system_oauth", "oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"):
+            await Config.upsert({"tool_server.connections":[{"type":"mcp","info":{"id":"resource-gate"},
+                "url":f"http://127.0.0.1:{port}/","auth_type":auth_type,"config":{"enable":True,
+                "access_grants":[{"principal_type":"user","principal_id":owner.id,"permission":"read"}]}}]})
+            for actor in (one,two):
+                try:
+                    await adapter.mcp_access("resource-gate",actor)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("MCP unexpectedly directly accessible")
+                client,specs = await private_mcp(request,"resource-gate",owner,actor,{})
+                try:
+                    assert [s["name"] for s in await adapter.mcp_specs("resource-gate", owner, specs)] == ["identity"]
+                    before, attempts = len(executed), len(rejected)
+                    stale.add(actor.id)
+                    result = await client.call_tool("identity",function_args={})
+                    text = next(c["text"] for c in result if c.get("type") == "text")
+                    assert executed[before:] == [actor.id] and rejected[attempts:] == [actor.id]
+                    assert json.loads(text) == {"auth":"Bearer fixture-token-"+actor.id,"user":actor.id}, text
+                finally:
+                    await client.disconnect()
         try:
             app.state.oauth_client_manager.allowed.remove(two.id)
             await private_mcp(request,"resource-gate",owner,two,{})

@@ -1,6 +1,6 @@
 # Development
 
-Целевая среда: Open WebUI **0.13.5**, Python 3.11 или 3.12. Runtime
+Целевая среда: Open WebUI **0.14.0**, Python 3.11 или 3.12. Runtime
 использует стандартную библиотеку и библиотеки установленного OWUI;
 дополнительный сервис и библиотеки оркестрации не требуются.
 
@@ -46,11 +46,11 @@ python3 tools/build_functions.py
 python3 tools/build_functions.py --destination /tmp/lhr-exports
 ```
 
-В destination — ровно две `.py` Functions для 0.13.5. Python API —
+В destination — ровно две `.py` Functions для 0.14.0. Python API —
 `build(destination=None)`. Выбора версии, `ReleaseProfile` и legacy exports нет.
 Unit export checks проверяют воспроизводимость, совпадение `dist/` с исходниками,
 отсутствие конфликтующих inlined symbols и холодный импорт без checkout.
-Native export checks загружают собранные файлы с настоящими API OWUI 0.13.5.
+Native export checks загружают собранные файлы с настоящими API OWUI 0.14.0.
 Установка и rollback описаны в [setup.md](setup.md).
 
 ## Комплект автора routing Skills
@@ -95,4 +95,10 @@ raise SystemExit(not result.wasSuccessful())
 PY
 ```
 
-Результаты проверок на точной версии платформы приведены в [отчёте 0.13.5](single-route-0135-acceptance.md).
+Результаты native, HTTP, Chromium и миграции приведены в [отчёте приёмки 0.14.0](owui-0140-acceptance.md).
+
+Для release smoke из корня проекта используйте отдельную БД внутри одноразового контейнера:
+
+```sh
+docker run --rm -v "$PWD:/work:ro" -e PYTHONPATH=/app/backend --entrypoint sh ghcr.io/open-webui/open-webui@sha256:a1f53f3eef2c36ea9881940691eeed6a99fea48288485b78a8d3eba860814a1e -c 'mkdir /tmp/project && cd /tmp/project && cp -R /work/src /work/tests /work/tools /work/dist /work/docs . && python tools/run_native_tests.py --suite smoke --data-root /tmp/lhr-native'
+```

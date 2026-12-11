@@ -119,7 +119,10 @@ class OWUIAdapter:
         if not await self.native_memory_allowed(metadata, model, user):
             return []
         from open_webui.utils.middleware import preload_memory
-        output = await preload_memory(request, deepcopy(state["source"]), user, model)
+        from open_webui.utils.memory import get_memory_folder
+
+        folder = await get_memory_folder(user, metadata)
+        output = await preload_memory(request, deepcopy(state["source"]), user, model, folder)
         request.scope["lite_handoff_metadata"]["initial_output"] = output
         return self.native_context_messages(request, metadata, state)
 
@@ -139,7 +142,7 @@ class OWUIAdapter:
                 if not (meta.get("builtinTools") or {}).get("knowledge", True):
                     continue
                 eligible = {(item.get("type"), item.get("id"), item.get("source"))
-                            for item in get_attached_knowledge(model, metadata)}
+                            for item in await get_attached_knowledge(model, metadata, user)}
                 async def check(kind, identifier):
                     return await self.native_knowledge_access(request, user, kind, identifier)
                 result = await scoped_knowledge_result(record, eligible, check)
@@ -239,10 +242,12 @@ class OWUIAdapter:
 
     async def tools(self, request, ids, user, extra):
         from open_webui.models.tools import Tools
-        from open_webui.utils.plugin import get_tools_cache, get_tool_contents_cache
+        from open_webui.utils.plugin import get_tools_cache, get_tool_contents_cache, sync_tool_sandbox_engine
 
         actor = await self.user(extra["__user__"]["id"])
         local = [identifier for identifier in ids if not identifier.startswith("server:")]
+        if local:
+            await sync_tool_sandbox_engine(request)
         rows = await Tools.get_tools_by_ids(local) if local else {}
         result = {}
         for identifier in local:
@@ -421,13 +426,23 @@ class OWUIAdapter:
         connection = await self.terminal_access(request, identifier, owner)
         if connection.get("owner_id") and connection["owner_id"] != actor.id:
             raise ValueError("Personal machine belongs to a different execution user")
-        if identifier.startswith("template:") or owner.id == actor.id:
-            connection = await machines.find_machine_connection(actor, identifier, metadata, request=request)
-            if not connection or connection.get("instance_user_id", actor.id) != actor.id:
+        resolved = await machines.find_machine_connection(actor, identifier, metadata, request=request)
+        if resolved is None:
+            if (identifier.startswith(("template:", "tether:")) or connection.get("owner_id")
+                    or owner.id == actor.id or await tools.has_connection_access(actor, connection)):
                 raise ValueError("Machine is unavailable in the execution user's context: " + identifier)
-            if (connection.get("scope") == "chat"
-                    and (connection.get("machine_context") or {}).get("chat_id") != metadata.get("chat_id")):
-                raise ValueError("Machine resolved outside the current chat context: " + identifier)
+            current = await self.terminal_access(request, identifier, owner)
+            if current != connection:
+                raise ValueError("Machine connection changed during discovery")
+            connection = await self.shared_machine_context(current, actor, metadata)
+        else:
+            connection = resolved
+        if connection.get("instance_user_id", actor.id) != actor.id:
+            raise ValueError("Machine belongs to a different execution user")
+        if ((connection.get("chat_id") and connection["chat_id"] != metadata.get("chat_id"))
+                or (connection.get("scope") == "chat" and
+                    (connection.get("machine_context") or {}).get("chat_id") != metadata.get("chat_id"))):
+            raise ValueError("Machine resolved outside the current chat context: " + identifier)
 
         headers, cookies = await self.terminal_headers(request, identifier, connection, actor, metadata)
         url = machines.get_machine_url(connection)
@@ -446,6 +461,42 @@ class OWUIAdapter:
             raise ValueError("Required model terminal has no available Tools: " + identifier)
         return connection, {**data, "url": url}, headers, cookies
 
+    async def shared_machine_context(self, connection, actor, metadata):
+        from open_webui.models.chats import Chats
+        from open_webui.utils import machines
+        from open_webui.utils.agents.session import get_session
+        from open_webui.utils.chat_id import is_saved_chat_id
+
+        result = {k: v for k, v in connection.items() if k not in {
+            "workspace", "machine_context", "chat_id", "template_id", "instance_user_id"}}
+        chat_id = metadata.get("chat_id")
+        folder_id = None
+        if chat_id and chat_id.startswith(machines.FOLDER_SESSION_ID_PREFIX):
+            folder_id = machines.get_folder_id_of_session(chat_id, actor.id)
+            await machines.require_folder_panels(actor, folder_id)
+        elif chat_id and is_saved_chat_id(chat_id):
+            chat = await Chats.get_chat_by_id(chat_id)
+            if not chat or not await Chats.has_chat_access(chat_id, actor, permission="write", chat=chat):
+                raise ValueError("Chat access denied")
+            if (chat.meta or {}).get("internal") and (chat.meta or {}).get("type") == "subagent":
+                raise ValueError("Machine resolved outside the current chat context")
+            session = await get_session(chat)
+            if session and session["machine_id"] == connection["id"]:
+                if (session.get("instance_user_id") or session["user"]) != actor.id:
+                    raise ValueError("Machine belongs to a different execution user")
+            result["chat_id"], folder_id = chat.id, chat.folder_id
+        if folder_id:
+            machine = await machines.get_folder_machine(folder_id)
+            result["workspace"] = {"id": machines.folder_session_id(folder_id, actor.id), "folder_id": folder_id,
+                                   "directory": machine["working_directory"]
+                                   if machine and machine["machine_id"] == connection["id"] else None}
+        return result
+
+    @staticmethod
+    def machine_context_header(name):
+        return name.lower().startswith(("x-machine-", "x-terminal-", "x-workspace-")) or name.lower() in {
+            "x-user-id", "x-session-id", "x-chat-id", "x-folder-id"}
+
     async def terminal_headers(self, request, identifier, connection, actor, metadata):
         from open_webui.utils.machines import machine_headers
 
@@ -455,8 +506,7 @@ class OWUIAdapter:
         headers, cookies = await self.server_headers(
             request, connection, actor, identifier, metadata, require_user_auth=True)
         for name in list(headers):
-            if name.lower().startswith(("x-machine-", "x-terminal-", "x-workspace-")) or name.lower() in {
-                    "x-user-id", "x-session-id"}:
+            if self.machine_context_header(name):
                 headers.pop(name)
         headers.update(machine_headers(connection))
         headers.update({"Content-Type": "application/json", "X-User-Id": actor.id})
@@ -472,6 +522,13 @@ class OWUIAdapter:
         metadata["machine_id"] = identifier
         metadata["model_id"] = (extra.get("__model__") or {}).get("id")
         connection, data, headers, cookies = await self.terminal_server(request, identifier, owner, actor, metadata)
+        from open_webui.utils.machines.tunnel import get_tunnel
+        # Native tunnel discovery rebuilds headers from admin configuration.
+        # Only open it when it can derive identity and project exclusively from OWUI.
+        configured_context = any(self.machine_context_header(name) for name in connection.get("headers") or {})
+        if not configured_context and (identifier.startswith("template:") or connection.get("owner_id") == actor.id
+                                       or await tools.has_connection_access(actor, connection)):
+            await get_tunnel(request, actor, metadata)
         service = data.get("service", "open_terminal")
         if (connection.get("config") or {}).get("working_directory_context", True):
             cwd, prompt = await asyncio.gather(tools.get_machine_cwd(data["url"], headers, cookies, service),
@@ -526,14 +583,20 @@ class OWUIAdapter:
         actor = await self.user(extra["__user__"]["id"])
         metadata = extra.get("__metadata__", {})
 
-        async def headers():
+        async def headers(refresh=False):
             values, _ = await tools.build_tool_server_headers(
-                connection, request, actor, server_id=server_id, metadata=metadata)
+                connection, request, actor, server_id=server_id, metadata=metadata, refresh=refresh)
             return values
 
-        auth = tools.OAuthTokenAuth(headers) if connection.get("auth_type") == "system_oauth" else None
+        oauth_types = {"oauth_2.1", "oauth_2.1_static", "oauth_2.1_cimd"}
+        auth_type = connection.get("auth_type")
+        if auth_type in oauth_types | {"system_oauth"} and connection.get("headers"):
+            # Configured headers must not impersonate a missing personal OAuth session.
+            connection = {**connection, "headers": {name: value for name, value in connection["headers"].items()
+                                                     if name.lower() != "authorization"}}
+        auth = tools.OAuthTokenAuth(headers) if auth_type in oauth_types | {"system_oauth"} else None
         initial = {} if auth else await headers()
-        if connection.get("auth_type") in ("oauth_2.1", "oauth_2.1_static") and not initial.get("Authorization"):
+        if auth_type in oauth_types and not (await headers()).get("Authorization"):
             raise HTTPException(status_code=401, detail="Auth required")
         client = tools.MCPClient(event_caller=extra.get("__event_call__") if metadata.get("session_id") else None,
                                  server_name=server_id)
@@ -615,10 +678,6 @@ class OWUIAdapter:
 
     async def stage_artifacts(self, request, state, metadata, stage):
         """Read the native display output for this attempt's witnessed specialist calls."""
-        from open_webui import tasks
-        from open_webui.models.chats import Chats
-        from open_webui.utils.chat_id import is_saved_chat_id
-
         chat_id, message_id = state.get("chat_id"), state.get("message_id")
         if not chat_id or not message_id:
             return []
@@ -627,24 +686,45 @@ class OWUIAdapter:
                    "kind": "agent", "agent_id": stage["agent_id"]}}
         if not ids:
             return []
+        from open_webui import runs
+        from open_webui.models.chats import Chats
+        from open_webui.utils.chat_id import is_saved_chat_id
+
         redis = getattr(request.app.state, "redis", None)
-        if redis or not metadata.get("task_id"):
-            snapshots = await tasks.get_response_streams_by_chat_id(redis, chat_id)
+        if redis:
+            snapshots = await runs.get_response_streams_by_chat_id(redis, chat_id)
         else:
-            snapshot = tasks.response_streams.get(metadata["task_id"])
+            snapshot = runs.response_streams.get(metadata.get("run_id") or message_id)
             snapshots = [snapshot] if snapshot else []
-        native_output = next((s["output"] for s in snapshots if s.get("chat_id") == chat_id
-                              and s.get("message_id") == message_id), None)
-        if native_output is None and is_saved_chat_id(chat_id):
+
+        outputs = [s.get("output") or [] for s in snapshots
+                   if s.get("chat_id") == chat_id and s.get("message_id") == message_id]
+        witnessed = {}
+        ambiguous = set()
+
+        def collect(output):
+            for item in output:
+                call_id = item.get("call_id")
+                if (item.get("type") != "function_call_output" or call_id not in ids
+                        or item.get("status") != "completed"):
+                    continue
+                values = list(item.get("files") or [])
+                values.extend({"type": "embed", "content": embed} for embed in item.get("embeds") or [])
+                previous = witnessed.get(call_id)
+                if previous and values and previous != values:
+                    ambiguous.add(call_id)
+                if values or previous is None:
+                    witnessed[call_id] = values
+
+        for output in outputs:
+            collect(output)
+        if any(not witnessed.get(key) for key in ids) and is_saved_chat_id(chat_id):
             message = await Chats.get_message_by_id_and_message_id(chat_id, message_id)
-            native_output = (message or {}).get("output", [])
+            collect((message or {}).get("output") or [])
         artifacts = []
-        for item in native_output or ():
-            if (item.get("type") != "function_call_output" or item.get("call_id") not in ids
-                    or item.get("status") != "completed"):
-                continue
-            artifacts.extend(item.get("files") or [])
-            artifacts.extend({"type": "embed", "content": embed} for embed in item.get("embeds") or [])
+        for call_id, values in witnessed.items():
+            if call_id not in ambiguous:
+                artifacts.extend(value for value in values if value not in artifacts)
         return artifacts
 
     async def file(self, file_id, user):
@@ -747,7 +827,7 @@ class OWUIAdapter:
                     or argument_digest(arguments) not in {saved["digest"], saved.get("normalized_digest")}):
                 raise ValueError("Approved Tool differs from the observed call")
             audit.append({"id": call_id, "name": saved["name"], "arguments": arguments,
-                          "generation": checkpoint["generation"],
+                          "generation": checkpoint["generation"], "provider_argument_digest": saved["digest"],
                           "executor": {"kind": "agent", "agent_id": target} if target else {"kind": "router"}})
         if sorted(c["id"] for c in audit) != sorted(expected):
             raise ValueError("Incomplete approval evidence")
@@ -931,7 +1011,7 @@ class OWUIAdapter:
             raise SummaryGenerationError("Open WebUI не подтвердил доступ к модели суммаризации.") from error
         isolated = Request({"type": "http", "method": "POST", "path": request.url.path,
                             "app": request.app, "headers": [], "state": {}})
-        config = await Config.get_many("chat.context_compaction.prompt_template", "task.model.params")
+        config = await Config.get_many("chat.context_compaction.prompt_template", "system_model.params")
         template = (config.get("chat.context_compaction.prompt_template") or "").strip()
         prompt = await prompt_template(template or DEFAULT_CONTEXT_COMPACTION_PROMPT, user)
         prompt = replace_messages_variable(prompt, [], "RECENT_MESSAGES")
@@ -940,7 +1020,7 @@ class OWUIAdapter:
         prompt = prompt.replace("{{PREVIOUS_SUMMARY}}", previous or "")
         body = {"model": model_id, "messages": [{"role": "user", "content": prompt}], "stream": False,
                 "n": 1, "metadata": {"task": "context_compaction"}}
-        params = config.get("task.model.params")
+        params = config.get("system_model.params")
         if isinstance(params, dict):
             body = apply_params_to_form_data(body, model, {key: value for key, value in params.items()
                                                            if value not in (None, "")})

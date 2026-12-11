@@ -117,7 +117,7 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_actors_auth_filters_repeat_calls_and_real_disconnect(self):
         from open_webui.models.config import Config
-        for auth in ('session','system_oauth','oauth_2.1'):
+        for auth in ('session','system_oauth','oauth_2.1','oauth_2.1_static','oauth_2.1_cimd'):
             self.connection['auth_type']=auth; await Config.upsert({'tool_server.connections':[self.connection]})
             async def run(actor):
                 with self.assertRaisesRegex(ValueError,'denied'): await self.adapter.mcp_access(self.sid,actor)
@@ -126,7 +126,7 @@ class NativeMcpTransportTest(unittest.IsolatedAsyncioTestCase):
                     result=await session.call('identity',{'value':value})
                     self.assertIn(actor.id,str(result))
                 await session.close()
-                prefix={'session':'session-','system_oauth':'system-','oauth_2.1':'oauth-'}[auth]
+                prefix={'session':'session-','system_oauth':'system-'}.get(auth,'oauth-')
                 calls=[c for c in self.seen if c['actor']==actor.id][-2:]
                 self.assertEqual(len(calls),2)
                 self.assertTrue(all(c['auth']=='Bearer '+prefix+actor.id for c in calls))

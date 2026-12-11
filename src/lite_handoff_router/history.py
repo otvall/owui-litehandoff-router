@@ -9,6 +9,7 @@ from .protocol import restore_handoff_receipts, actual_user, completed_pairs, ob
 from .skills import READERS, ROUTING_PROFILE_READER, SKILL_CATALOG
 from .native_context import NATIVE_CONTEXT_NAMES, native_record, project_native_results
 from .tool_history import result_status
+from .routing_trace import argument_digest
 
 HISTORICAL_AGENT_TURN = "historical_agent_turn"
 CONVERSATION_HISTORY_TOOL = "load_conversation_history"
@@ -23,7 +24,7 @@ def fingerprint(call):
         return None
     if not isinstance(arguments, dict):
         return None
-    return json.dumps([call.get("id"), function.get("name"), arguments], sort_keys=True, ensure_ascii=False)
+    return call.get("id"), function.get("name"), argument_digest(arguments)
 
 
 def audit_fingerprint(record):
@@ -93,6 +94,12 @@ def analyze(messages, *, current_boundary=None, audit=(), saved_call_ids=None):
         for record in records:
             if isinstance(record, dict) and (key := audit_fingerprint(record)) is not None:
                 by_fingerprint.setdefault(key, []).append(record)
+                # The approval dialog normalizes arguments for execution. The
+                # native continuation can replay the original provider JSON.
+                if record.get("provider_argument_digest"):
+                    original = (record["id"], record["name"], record["provider_argument_digest"])
+                    if original != key:
+                        by_fingerprint.setdefault(original, []).append(record)
         for i, n, r in group:
             call = messages[i]["tool_calls"][n]
             matching = by_fingerprint.get(fingerprint(call), ())

@@ -1,4 +1,4 @@
-"""Drive the installed Functions through the 0.13.5 streaming Tool loop."""
+"""Drive the installed Functions through the 0.14.0 streaming Tool loop."""
 
 import json
 from unittest.mock import patch
@@ -270,11 +270,77 @@ class SequentialHandoffsTest(NativeRouteFixture):
             else:
                 self.assertEqual(state["phase"], "finished")
 
+    async def test_next_recipient_rechecks_acl_of_a_published_upload(self):
+        from open_webui.models.access_grants import AccessGrants
+        from open_webui.models.knowledge import Knowledges, KnowledgeForm
+        from open_webui.models.auths import Auths
+        from lite_handoff_router.owui_adapter import OWUIAdapter
+        from lite_handoff_router.model_execution import prepare_model
+
+        actor = await Auths.insert_new_auth(uuid4().hex + "@route.test", "fixture", "Reader", role="user")
+        from open_webui.models.models import ModelForm, Models
+        pipe = self.app.state.MODELS[self.router]["info"]["base_model_id"]
+        for base in (pipe, self.agent_base, self.router_llm):
+            await Models.insert_new_model(ModelForm(id=base, name=base, params={}, meta={}), self.user.id)
+        for model in (self.router, self.agent, self.router_llm, self.agent_base, pipe):
+            await AccessGrants.grant_access("model", model, "user", actor.id, "read")
+        await AccessGrants.grant_access("skill", self.route, "user", actor.id, "read")
+        grant = {"principal_type": "user", "principal_id": actor.id, "permission": "read"}
+        shared = await Knowledges.insert_new_knowledge(self.user.id, KnowledgeForm(
+            name="Stage files", description="", access_grants=[grant]))
+        await Knowledges.add_file_to_knowledge_by_id(shared.id, self.file_id, self.user.id)
+        body, metadata = await self.parent("Review the published file", actor=actor)
+        state = self.request.scope["lite_handoff_router"]
+        earlier = {"stage": 1, "agent_id": "first", "objective": "Publish", "assignment": {"generation": 1, "call_id": "first-delegate"},
+                   "result": {"result": "Published", "file_ids": [self.file_id]}}
+        state["stages"] = [earlier, {"stage": 2, "agent_id": self.agent, "objective": "Review",
+                                     "assignment": {"generation": 3, "call_id": "next-delegate"}, "file_ids": []}]
+        adapter = OWUIAdapter()
+        async def prepare():
+            return await prepare_model(adapter, self.request, body, actor, dict(metadata), state,
+                                       self.router_llm, {}, target=self.agent)
+        draft, _ = await prepare()
+        self.assertIn(self.file_id, [f["id"] for f in draft["metadata"]["files"]])
+        await AccessGrants.revoke_access("knowledge", shared.id, "user", actor.id, "read")
+        with self.assertRaisesRegex(ValueError, "OWUI file unavailable or denied"):
+            await prepare()
+
+    async def test_regeneration_keeps_specialist_artifacts_in_the_observed_attempt(self):
+        from types import SimpleNamespace
+        from open_webui import runs
+        from open_webui.models.chats import Chats
+        from unittest.mock import AsyncMock
+        from lite_handoff_router.observation import observe_response
+        from lite_handoff_router.owui_adapter import OWUIAdapter
+
+        _, metadata = await self.parent("Regenerate the specialist answer")
+        chat_id, mid = metadata["chat_id"], metadata["message_id"]
+        stage = {"stage": 1, "agent_id": self.agent}
+        executor = {"kind": "agent", "agent_id": self.agent}
+        def attempt():
+            state = {"chat_id": chat_id, "message_id": mid, "stages": [stage], "max_handoffs_per_turn": 2}
+            item = {"type": "function_call", "name": "lookup", "call_id": "same-provider-id", "arguments": "{}"}
+            output = observe_response({"output": [item]}, state, executor)
+            return state, output["output"][0]["call_id"]
+        _, old = attempt()
+        state, new = attempt()
+        self.assertNotEqual(old, new)
+        def output(cid, text):
+            return {"type": "function_call_output", "status": "completed", "call_id": cid, "embeds": [text]}
+        snapshots = [{"chat_id": chat_id, "message_id": mid, "output": [output(old, "old")]},
+                     {"chat_id": chat_id, "message_id": "branch", "output": [output(new, "branch")]}]
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=object())))
+        with patch.object(runs, "get_response_streams_by_chat_id", AsyncMock(return_value=snapshots)), \
+                patch.object(Chats, "get_message_by_id_and_message_id", AsyncMock(return_value={
+                    "output": [output(old, "old"), output(new, "current")]})):
+            self.assertEqual(await OWUIAdapter().stage_artifacts(request, state, {"run_id": "approval"}, stage),
+                             [{"type": "embed", "content": "current"}])
+
     async def test_checkpoint_retains_previous_work_and_native_stop_blocks_late_approval(self):
         from copy import deepcopy
         from fastapi import HTTPException
         from starlette.requests import Request
-        from open_webui.main import stop_tasks_by_chat_id_endpoint
+        from open_webui.main import cancel_runs_by_chat_id_endpoint
         from open_webui.models.chats import Chats
         from open_webui.utils.tool_approval import ResolveToolCallForm, resolve_tool_call_output
 
@@ -321,7 +387,7 @@ class SequentialHandoffsTest(NativeRouteFixture):
         self.assertTrue(stale_writer["stopped"])
         await adapter.check_resumed_turn(resumed)
 
-        await stop_tasks_by_chat_id_endpoint(self.request, cid, self.user)
+        await cancel_runs_by_chat_id_endpoint(self.request, cid, self.user)
         with self.assertRaises(HTTPException) as rejection:
             await resolve_tool_call_output(cid, mid, ResolveToolCallForm(call_id="pending", action="approve"), self.user)
         self.assertEqual(rejection.exception.status_code, 409)

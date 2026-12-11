@@ -10,7 +10,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
 app = FastAPI()
-MODELS = ["shared-router", "shared-a", "shared-b", "shared-c"]
+MODELS = ["shared-router", "shared-a", "shared-b", "shared-c", "shared-summary"]
+recorded = {"requests": 0, "summaries": []}
+
+
+@app.get("/fixture/counts")
+async def counts():
+    return recorded
 
 
 @app.get("/v1/models")
@@ -33,7 +39,13 @@ def fragment(marker):
 @app.post("/v1/chat/completions")
 async def completion(request: Request):
     body = await request.json()
+    recorded["requests"] += 1
     model = body["model"]
+    if model == "shared-summary":
+        recorded["summaries"].append({k: body[k] for k in ("temperature", "max_tokens", "stream", "tools") if k in body})
+        return {"object": "chat.completion", "id": "fixture-summary", "model": model,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "Previous fixture conversation."}}]}
     messages = body["messages"]
     names = {t["function"]["name"] for t in body.get("tools", [])}
     all_calls = {
@@ -58,7 +70,11 @@ async def completion(request: Request):
     if model == "shared-router":
         assert "run_command" in names, names
         assert "delegate_task" not in names and "lite_parallel" not in names
-        if any(str(m.get("content")).startswith("[Current handoff stage data]") for m in messages):
+        packet = next((json.loads(m["content"].split("\n", 1)[1]) for m in messages
+                       if str(m.get("content")).startswith("[Current handoff stage data]")), {})
+        if packet and "chain" in question and len(packet["results"]) == 1:
+            calls = [("lite_delegate", {"agent_id": "shared-fixture-b", "objective": "Review the displayed result"})]
+        elif packet:
             answer = '{"decision":"finish"}'
         elif "reject-route" in question and "lite_delegate" in results and "reject" in results["lite_delegate"]:
             answer = "PASS REJECT ROUTER"
@@ -78,19 +94,25 @@ async def completion(request: Request):
             calls = [("visualize", {"title": marker})]
         else:
             answer = "@@@VIZ-START\n" + fragment(marker) + "\n@@@VIZ-END\nPASS VISUALIZER " + marker
+    elif "cli-files" in question:
+        if "run_command" not in results:
+            calls = [("run_command", {"command": "owui files list", "wait": 10})]
+        else:
+            assert f"attachment_{marker}.txt" in results["run_command"], results
+            answer = "PASS CLI " + marker
     elif model == "shared-b":
         assert "run_command" not in names, names
         answer = "PASS B NO TERMINAL"
     else:
         assert {"run_command", "read_file", "display_file"} <= names, names
         if "run_command" not in results:
-            calls = [("run_command", {"command": f"printf 'LHR_{marker}' > {target}"})]
+            calls = [("run_command", {"wait": 0, "command": f"sleep 2 && printf 'LHR_{marker}' > {target}"})]
         elif (
             process := json.loads(
                 results.get("get_process_status", results["run_command"])
             )
         ).get("status") == "running":
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.65)
             calls = [("get_process_status", {"process_id": process["id"]})]
         elif "read_file" not in results:
             calls = [("read_file", {"path": target})]

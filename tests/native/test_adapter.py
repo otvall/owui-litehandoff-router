@@ -161,7 +161,7 @@ class NativeAdapterTest(unittest.IsolatedAsyncioTestCase):
                     patch.object(chat, "generate_openai_chat_completion", AsyncMock(return_value=response)) as provider,
                     patch.object(Config, "get_many", AsyncMock(return_value={
                         "chat.context_compaction.prompt_template": template,
-                        "task.model.params": {"temperature": 0.2, "stream": True,
+                        "system_model.params": {"temperature": 0.2, "max_tokens": 127, "stream": True,
                                               "stream_options": {"include_usage": True}},
                     })),
                     patch.object(Config, "get", AsyncMock(return_value=False)),
@@ -194,6 +194,9 @@ class NativeAdapterTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["messages"][0]["content"],
                                  "Custom Earlier / USER: Old question / ")
                 self.assertEqual(body["temperature"], 0.2)
+                self.assertEqual(body["max_tokens"], 127)
+                self.assertNotIn("tools", body)
+                self.assertEqual(messages, [{"role": "user", "content": "Old question"}])
                 self.assertEqual(body["metadata"]["task"], "context_compaction")
 
 

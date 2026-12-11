@@ -29,6 +29,17 @@ def turn(agent, value):
 
 
 class HistoryTest(unittest.TestCase):
+    def test_resumed_call_accepts_only_the_signed_provider_and_approved_arguments(self):
+        from lite_handoff_router.routing_trace import argument_digest
+        executor = {"kind": "agent", "agent_id": "a"}
+        record = {"id": "command", "name": "run_command", "arguments": {"wait": "0"},
+                  "provider_argument_digest": argument_digest({"wait": 0}), "generation": 2, "executor": executor}
+        for arguments, expected in (({"wait": 0}, executor), ({"wait": "0"}, executor), ({"wait": 10}, {"kind":"unknown"})):
+            messages = [{"role": "user", "content": "Continue"},
+                        {"role": "assistant", "tool_calls": [call("run_command", "command", arguments)]},
+                        {"role": "tool", "tool_call_id": "command", "content": "finished"}]
+            self.assertEqual(analyze(messages, current_boundary=0, audit=[record])[0].executor, expected)
+
     def test_handoff_filters_routing_prose_and_describes_foreign_visualizer_blocks(self):
         history = turn("visualizer", "done")
         history[1]["content"] = "Forwarding to the visualizer."

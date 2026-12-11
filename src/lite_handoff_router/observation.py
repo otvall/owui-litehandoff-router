@@ -98,7 +98,8 @@ def normalize_stage_call_ids(response, state, generation, executor):
         if not raw:
             return False
         if slot not in slots:
-            native = raw
+            # A regenerated answer can reuse both the message ID and the provider call ID.
+            native = "call_" + uuid4().hex[:24] if executor.get("kind") == "agent" else raw
             while native in records:
                 native = "call_" + uuid4().hex[:24]
             slots[slot] = native

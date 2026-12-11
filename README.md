@@ -1,6 +1,6 @@
 # OWUI Lite Handoff Router
 
-Router для Open WebUI **0.13.5**: самостоятельный ответ или передача
+Router для Open WebUI **0.14.0**: самостоятельный ответ или передача
 текущего запроса разрешённому агенту через routing Skill и `lite_delegate`.
 Агент продолжает тот же чат; новое сообщение снова получает Router.
 Пользователю достаточно прав на модели: настроенные Tools/Skills/MCP загружаются
@@ -26,7 +26,7 @@ system с правилами и отдельный служебный `list_avai
 - [Пример контекста Router и двух агентов в одном чате](docs/agent-context-example.md)
 - [Разделение Skills](docs/skills.md)
 - [Агент для создания routing Skills](docs/routing-author-agent.md)
-- [Приёмка на 0.13.5](docs/single-route-0135-acceptance.md)
+- [Приёмка Open WebUI 0.14.0 и Open Terminal 0.19.0](docs/owui-0140-acceptance.md)
 
 ```sh
 python3 tools/build_functions.py
@@ -34,7 +34,7 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python tools/run_native_tests.py
 ```
 
-Целевая версия — Open WebUI 0.13.5. Для Router установите Functions
+Целевые версии — Open WebUI 0.14.0 и Open Terminal 0.19.0. Для Router установите Functions
 `dist/router_preparation.py` и `dist/lite_handoff_router.py`.
 Отдельный Tool `dist/routing_skill_authoring.py` устанавливается по инструкции помощника.
 Версия указана информационно в metadata; runtime не ограничивает запуск по номеру версии.
