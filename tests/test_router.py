@@ -137,6 +137,25 @@ class RouterTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "detached"):
             await tools["card_helper"]["callable"]()
 
+    async def test_disabled_planning_drops_same_named_workspace_tool(self):
+        from unittest.mock import AsyncMock
+        adapter = Adapter()
+        model = await adapter.model(None, "router", User())
+        model["info"]["meta"]["builtinTools"] = {"todos": False}
+        adapter.model = AsyncMock(return_value=model)
+        fake = AsyncMock()
+        adapter.tools = AsyncMock(return_value={"write_todos": {"tool_id": "base",
+            "spec": {"name": "write_todos", "parameters": {}}, "callable": fake}})
+        request = SimpleNamespace(scope={}, app=SimpleNamespace(state=SimpleNamespace(MODELS={"llm": {"owned_by": "openai"}})))
+        body = {"stream": True, "model": "router", "messages": [{"role":"user","content":"Calculate and send."}]}
+        registry = {"a": {"agent_id": "a", "skill_id": "route-a", "name": "A"}}
+        state = begin(request, body, {}, "u", registry, [], ["base"], [], max_handoffs_per_turn=5)
+        draft, tools = await prepare_model(adapter, request, body, User(), {}, state, "llm", {})
+        self.assertNotIn("write_todos", tools)
+        self.assertNotIn("write_todos", [entry["function"]["name"] for entry in draft["tools"]])
+        self.assertNotIn("handoff_plan", state)
+        fake.assert_not_awaited()
+
     async def test_separate_delegate_tool_cannot_replace_the_inline_callable(self):
         adapter = Adapter()
         loaded = await adapter.tools(None, [], User(), {})

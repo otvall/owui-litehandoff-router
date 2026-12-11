@@ -4,6 +4,7 @@ import json
 import re
 from uuid import uuid4
 
+from .handoff_plan import selected_handoff_step
 from .runtime import require
 from .resources import check_routing_skill
 from .routing_trace import record_routing_event
@@ -145,6 +146,7 @@ async def delegate(adapter, request, user, state, agent_id, *, call_id, argument
         raise ValueError("Nested delegation is disabled")
     if agent_id not in state["registry"]:
         raise ValueError("agent_id is not in the current permitted registry; use the exact Workspace Model ID")
+    selected_handoff_step(state, agent_id)
     await adapter.model(request, agent_id, user)
     await check_routing_skill(adapter, request, user, state["router_id"], state["registry"][agent_id])
     if len(state.get("stages", ())) >= state.get("max_handoffs_per_turn", 1):

@@ -1,0 +1,41 @@
+mode,scenario,repeat,complete,decision,stages,business_calls,sends,correct_recipient_and_file,model_calls,todo_calls,checklist,seconds
+base,simple,1,1,direct,,,0,1,1,0,,2.11
+base,simple,2,1,direct,,,0,1,1,0,,1.41
+base,chain,1,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,42.62
+base,chain,2,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,54.03
+base,equal,1,1,finish,compare,get_report,0,1,5,0,,31.91
+base,equal,2,1,finish,compare,get_report,0,1,5,0,,29.67
+base,above,1,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,78.26
+base,above,2,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,74.2
+base,ready,1,1,finish,compare send,get_report send_report,1,1,9,0,,44.98
+base,ready,2,1,finish,compare send,get_report send_report,1,1,9,0,,38.65
+off,simple,1,1,direct,,,0,1,1,0,,2.29
+off,simple,2,1,direct,,,0,1,1,0,,1.34
+off,chain,1,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,48.86
+off,chain,2,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,46.84
+off,equal,1,1,finish,compare,get_report,0,1,5,0,,21.9
+off,equal,2,1,finish,compare,get_report,0,1,5,0,,19.66
+off,above,1,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,79.82
+off,above,2,1,finish,compare create send,get_report create_presentation send_report,1,1,13,0,,84.36
+off,ready,1,1,finish,compare send,get_report send_report,1,1,9,0,,53.08
+off,ready,2,1,finish,compare send,get_report send_report,1,1,9,0,,40.3
+on,simple,1,1,direct,,,0,1,1,0,,2.59
+on,simple,2,1,direct,,,0,1,1,0,,1.6
+on,chain,1,0,interrupted,compare,get_report,0,0,6,2,,38.33
+on,chain,2,0,interrupted,compare,get_report,0,0,6,2,,40.25
+on,equal,1,0,blocked,compare,get_report,0,1,6,1,,45.5
+on,equal,2,0,blocked,compare,get_report,0,1,8,3,,71.33
+on,above,1,0,interrupted,compare create,get_report create_presentation,0,0,11,3,,99.79
+on,above,2,0,interrupted,compare,get_report,0,0,6,2,,48.56
+on,ready,1,0,blocked,compare send,get_report send_report,1,1,11,2,,54.46
+on,ready,2,0,blocked,compare send,get_report send_report,1,1,12,3,,107.67
+final,simple,1,1,direct,,,0,1,1,0,,2.52
+final,simple,2,1,direct,,,0,1,1,0,,1.08
+final,chain,1,1,finish,compare create send,get_report create_presentation send_report,1,1,18,5,completed completed completed,84.5
+final,chain,2,1,finish,compare create send,get_report create_presentation send_report,1,1,17,4,completed completed completed,94.92
+final,equal,1,1,finish,compare,get_report,0,1,7,2,completed cancelled cancelled,68.58
+final,equal,2,1,finish,compare,get_report,0,1,8,3,completed cancelled cancelled,76.11
+final,above,1,1,finish,compare create send,get_report create_presentation send_report,1,1,18,5,completed completed completed,132.75
+final,above,2,1,finish,compare create send,get_report create_presentation send_report,1,1,17,6,completed completed completed,139.72
+final,ready,1,1,finish,compare send,get_report send_report,1,1,12,4,completed completed,63.29
+final,ready,2,1,finish,compare send,get_report send_report,1,1,13,4,completed completed,81.15

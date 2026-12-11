@@ -175,6 +175,7 @@ def routing_entries(snapshot):
     return (entries, invalid)
 
 """Persist signed routing evidence alongside the assistant message."""
+from copy import deepcopy
 import hashlib
 import hmac
 import json
@@ -207,6 +208,8 @@ async def record_routing_event(adapter, state, user, stage=None, status=None, ag
     trace = state.get('routing_trace')
     if trace is None:
         return
+    if state.get('handoff_plan') is not None:
+        trace['handoff_plan'] = deepcopy(state['handoff_plan'])
     if stage:
         trace.update(call_ids=state.get('stage_call_ids', {}), stages=state['stages'], limit=state['max_handoffs_per_turn'], input_file_ids=state.get('input_file_ids', []), active_agent=state['active_agent'])
         if len(trace['events']) < 256:

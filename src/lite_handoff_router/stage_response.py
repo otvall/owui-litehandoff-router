@@ -162,7 +162,10 @@ def stage_stream(response, state, *, review, private=False, on_decision=None, on
             if state.get("review_tools_disabled"):
                 raise ValueError("Лимит инструментов исчерпан. Оставшееся действие не выполнено.")
             calls = [c for c in state["audit"] if c["generation"] == state["generation"]]
-            if len(calls) != 1 or calls[0]["name"] not in {"read_routing_profile", "lite_delegate"}:
+            allowed = {"read_routing_profile", "lite_delegate"}
+            if state.get("router_todos_available"):
+                allowed.add("write_todos")
+            if len(calls) != 1 or calls[0]["name"] not in allowed:
                 raise ValueError("Недопустимый управляющий вызов Router.")
             call = calls[0]
             yield stage_sse(stage_chunk(calls=[{"index": 0, "type": "function", "id": call["id"],
@@ -176,6 +179,11 @@ def stage_stream(response, state, *, review, private=False, on_decision=None, on
             raise ValueError("Этап прерван до завершения ответа.")
         elif private:
             decision = parse_stage_decision("".join(text))
+            if decision == {"decision": "finish"}:
+                open_steps = [step["action"] for step in (state.get("handoff_plan") or {}).get("steps", [])
+                              if step.get("status") not in {"completed", "cancelled"}]
+                if open_steps:
+                    decision = {"decision": "blocked", "message": "Нет подтверждения выполнения: " + ", ".join(open_steps)}
             blocked = decision.get("decision") == "blocked" and isinstance(decision.get("message"), str)
             published = state["stages"][-1].get("result", {}).get("result", "") if blocked else ""
             if blocked and decision["message"] == "" and published.strip():

@@ -137,7 +137,7 @@ def routing_guidance():
     return (
         "The server-provided list_available_skills result contains the current routing catalog. "
         "It is preloaded context; do not call list_available_skills. "
-        "Keep planning private. In a routing-tool response, emit only the tool call, with no preamble. "
+        "Use the available checklist for multi-stage planning; otherwise plan privately. In a routing-tool response, emit only the tool call, with no preamble. "
         "Work back from the requested deliverable to any missing inputs. Reuse ready material. "
         "Choose the first feasible assignment by its output. Match data sources to the subject and metric. "
         "Assign one specialist per response, even for independent sources. Wait for its published result. "

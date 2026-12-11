@@ -4,6 +4,7 @@ import asyncio
 
 from pydantic import BaseModel, Field
 
+from ..handoff_plan import selected_handoff_step
 from ..execution import prepare_execution
 from ..owui_adapter import OWUIAdapter
 from ..protocol import confirmed_transition
@@ -41,11 +42,13 @@ class Pipe:
         transition = confirmed_transition(state, state["source"])
         stages = state.get("stages", [])
         if transition:
-            state["phase"] = "preparing"
             args = transition["arguments"]
+            plan_step = selected_handoff_step(state, args["agent_id"])
+            state["phase"] = "preparing"
             target = args["agent_id"]
             state["stages"] = [*stages, {"agent_id": target, "stage": len(stages) + 1,
-                "objective": args.get("objective"), "assignment": transition, "file_ids": []}]
+                "objective": args.get("objective"), "assignment": transition, "file_ids": [],
+                **({"plan_step_id": plan_step} if plan_step else {})}]
         events = {"__event_emitter__": __event_emitter__, "__event_call__": __event_call__,
                   "__oauth_token__": __oauth_token__}
         try:

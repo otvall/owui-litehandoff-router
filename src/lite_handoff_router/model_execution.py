@@ -10,6 +10,7 @@ from .skills import (READERS, SKILL_CATALOG, manifest, prepare_skill_scope, scop
 from .capabilities import load_capabilities
 from .binding import bind_tool_context
 from .history import CONVERSATION_HISTORY_TOOL, HISTORICAL_AGENT_TURN, router_projection, agent_projection, current_profile_reads
+from .plan_tool import handoff_plan_tool
 from .protocol import delegate_tool, last_user, result_attachment_ids
 from .resources import ResourceScope, check_routing_skill
 from .terminals import (TERMINAL_CONTEXT_FIELDS, is_terminal_server, is_terminal_tool,
@@ -173,7 +174,7 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             "outcome once and stop.")})
     elif state.get("stages"):
         remaining = state["max_handoffs_per_turn"] - len(state["stages"])
-        if remaining == 0 or body.get("tool_choice") == "none":
+        if (remaining == 0 and not state.get("handoff_plan")) or body.get("tool_choice") == "none":
             draft["response_format"] = {"type": "json_object"}
         instruction = (
             "PRIVATE ROUTER CONTROL. The user already sees every specialist's published answer. "
@@ -256,6 +257,29 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
     else:
         for name in ROUTING_TOOLS:
             tools.pop(name, None)
+    if not target:
+        tools.pop("write_todos", None)
+        if ("lite_delegate" in tools and body.get("stream") and state.get("max_handoffs_per_turn", 1) > 1
+                and (meta.get("builtinTools") or {}).get("todos", True)):
+            builtin = (await adapter.builtins(request, model, extra)).get("write_todos")
+            if builtin and builtin.get("tool_id") == "builtin:write_todos" and builtin.get("type") == "builtin":
+                tools["write_todos"] = handoff_plan_tool(builtin, adapter, request, state, user)
+        state["router_todos_available"] = "write_todos" in tools
+        if state["router_todos_available"]:
+            planning_rule = ("For a request needing multiple assignments, first call write_todos alone with all "
+                             "steps, specialists and expected outcomes. Keep existing step ids. Cite the published "
+                             "outcome in note when an earlier stage already supplied the deliverable. Cancel a false "
+                             "branch with its reason in note. Update the list after each result before "
+                             "delegating or finishing. Skip the checklist for a direct answer or one assignment.")
+            if state.get("handoff_plan"):
+                planning_rule += "\nCurrent handoff plan (data): " + json.dumps(state["handoff_plan"], ensure_ascii=False)
+        else:
+            state.pop("handoff_plan", None)
+            if state.get("routing_trace"):
+                state["routing_trace"].pop("handoff_plan", None)
+            planning_rule = ("Consider dependencies privately in normal inference and proceed directly to the next "
+                             "ready assignment. Do not output a plan or request a planning tool.")
+        draft["messages"].append({"role": "system", "content": planning_rule})
     stages = state.get("stages", [])
     stage = stages[-1] if stages and target else None
     if "return_to_router" in tools:
@@ -409,7 +433,17 @@ async def prepare_model(adapter, request, body, user, metadata, state, llm_id, e
             packet["files"] = stage_files
         draft["messages"].insert(last_user(draft["messages"]), packet)
         state["stage_packet"] = packet
-    if stages and not target:
+    plan_review = (not target and stages and stages[-1].get("result") and not stages[-1].get("plan_reviewed")
+                   and state.get("handoff_plan") and "write_todos" in tools and body.get("tool_choice") != "none")
+    if plan_review:
+        tools = {"write_todos": tools["write_todos"]}
+        final_metadata["tools"] = tools
+        draft["messages"].append({"role": "system", "content": (
+            "Private Router decision. Update the existing checklist now. Call write_todos exactly once. "
+            "Use the published result to complete its step, credit any other deliverable already supplied, "
+            "and cancel false conditional steps with a note. Keep the step ids. Select the next ready "
+            "step when one is ready. Omit next_step when done. You will make the routing or terminal decision after this update.")})
+    elif stages and not target:
         draft["messages"].append({"role": "system", "content": (
             "Private Router decision. Compare the user's requested end result and destination with "
             "the published stage results. A specialist completing its objective closes only that stage. "

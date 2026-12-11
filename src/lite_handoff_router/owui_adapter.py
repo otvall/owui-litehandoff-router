@@ -642,6 +642,27 @@ class OWUIAdapter:
             raise ValueError("Required MCP connection unavailable or denied: " + server_id)
         return connection
 
+    def plan_publication_lock(self, request, chat_id):
+        from weakref import WeakValueDictionary
+        import os
+
+        redis = getattr(request.app.state, "redis", None)
+        if redis is not None:
+            return redis.lock("lite:handoff:todos:" + chat_id, timeout=60, blocking_timeout=2)
+        if int(os.environ.get("UVICORN_WORKERS") or 1) > 1:
+            raise RuntimeError("Shared checklist coordination unavailable")
+        locks = getattr(request.app.state, "lite_plan_locks", None)
+        if locks is None:
+            locks = request.app.state.lite_plan_locks = WeakValueDictionary()
+        return locks.setdefault(chat_id, asyncio.Lock())
+
+    async def chat_todos(self, chat_id, user):
+        from open_webui.models.chats import Chats
+
+        if not await Chats.get_accessible_chat_by_id(chat_id, user, permission="write"):
+            raise ValueError("Chat unavailable")
+        return await Chats.get_chat_todos_by_id(chat_id)
+
     async def builtins(self, request, model, extra):
         from open_webui.utils.tools import get_builtin_tools
 
@@ -837,6 +858,7 @@ class OWUIAdapter:
         if trace.get("active_agent") != target:
             raise ValueError("Stale sequential handoff checkpoint")
         state.update(request_id=trace["request_id"], stage_call_ids=deepcopy(trace.get("call_ids", {})),
+                     handoff_plan=deepcopy(trace.get("handoff_plan")),
                      stages=deepcopy(trace["stages"]),
                      max_handoffs_per_turn=trace["limit"], input_file_ids=trace.get("input_file_ids", []))
         metadata["lite_router"]["request_id"] = state["request_id"]

@@ -134,8 +134,17 @@ class SequentialHandoffsTest(NativeRouteFixture):
             params={}, meta={"toolIds": [tool_id]}), self.user.id)
         self.app.state.MODELS[mailbox] = {"id": mailbox, "owned_by": "openai", "info": row.model_dump()}
         self.preparation_source.AGENTS[mailbox] = self.route
-        for limit, send, temporary in ((5, True, False), (5, False, False), (1, True, False),
-                                       (1, False, False), (5, True, True)):
+        cases = ((5, True, False, True), (5, True, False, False),
+                (5, False, False, True), (1, True, False, True), (1, False, False, True), (5, True, True, True), (5, True, False, True))
+        for index, (limit, send, temporary, enabled) in enumerate(cases):
+            display_failure = index == len(cases) - 1
+            from open_webui.models.chats import Chats
+            model = self.app.state.MODELS[self.router]["info"]
+            model["meta"]["builtinTools"] = {"todos": enabled}
+            await Models.update_model_by_id(self.router, ModelForm.model_validate(model), user_id=self.user.id)
+            visible = enabled and not temporary and limit > 1
+            planned = visible and send
+            revisions = []
             self.app.state.sent = []
             self.preparation.valves.max_handoffs_per_turn = limit
             question = "forecast then email" if send else "forecast only"
@@ -155,9 +164,12 @@ class SequentialHandoffsTest(NativeRouteFixture):
                 self.assertTrue({"create_tasks", "update_task"}.isdisjoint(schemas))
                 if owner == self.router_llm:
                     self.assertIn("Follow next_offset", systems)
-                    delegate = schemas["lite_delegate"]["parameters"]
-                    self.assertEqual(delegate["required"], ["agent_id", "objective"])
-                    self.assertIn("outcome", delegate["properties"]["objective"]["description"])
+                    if planned and results and len(results) not in revisions:
+                        self.assertEqual(set(schemas), {"write_todos"})
+                    else:
+                        delegate = schemas["lite_delegate"]["parameters"]
+                        self.assertEqual(delegate["required"], ["agent_id", "objective"])
+                        self.assertIn("outcome", delegate["properties"]["objective"]["description"])
                     if results:
                         self.assertIn("published evidence", systems)
                         self.assertNotIn("objective", packet)
@@ -167,7 +179,18 @@ class SequentialHandoffsTest(NativeRouteFixture):
                             self.assertEqual(form_data["response_format"], {"type": "json_object"})
                         self.assertIn('{"decision":"finish"}', systems)
                         self.assertIn('{"decision":"blocked"', systems)
-                    if not results:
+                    self.assertEqual("write_todos" in schemas, visible)
+                    if planned and len(results) not in revisions:
+                        n = len(results)
+                        revisions.append(n)
+                        name = "write_todos"
+                        args = {"steps": [{"id": key, "agent_id": agent, "action": action,
+                                 "expected_result": result, "status": "completed" if i < n else
+                                 ("in_progress" if i == n else "pending")}
+                                for i, (key, agent, action, result) in enumerate((
+                                   ("f", self.agent, "Calculate", "Forecast"), ("m", mailbox, "Send", "Receipt")))],
+                                "next_step": ("f", "m", None)[n]}
+                    elif not results:
                         name, args = "lite_delegate", {"agent_id": self.agent, "objective": "forecast"}
                     elif send and len(results) == 1 and limit > 1:
                         name, args = "lite_delegate", {"agent_id": mailbox, "objective": "send forecast"}
@@ -198,14 +221,23 @@ class SequentialHandoffsTest(NativeRouteFixture):
                     yield "data: [DONE]\n\n"
                 return StreamingResponse(stream(), media_type="text/event-stream")
 
-            with patch.object(chat, "generate_openai_chat_completion", provider):
+            from open_webui.tools import builtin
+            from contextlib import nullcontext
+            failure = patch.object(Chats, "update_chat_todos_by_id", side_effect=RuntimeError("storage unavailable"))
+            with failure if display_failure else nullcontext(), patch.object(
+                    builtin, "_emit_todos", wraps=builtin._emit_todos) as emit_todos, patch.object(
+                    chat, "generate_openai_chat_completion", provider):
                 ctx = await self.run_loop(self.request, body, self.user, metadata)
             output = ctx["assistant_message"]["output"]
             public = "".join(p.get("text", "") for item in output if item["type"] == "message"
                              for p in item["content"])
             self.assertEqual(public.count("forecast marker 731"), 1)
             self.assertNotIn("decision", public)
-            self.assertNotIn("chat:message:tasks", [event.get("type") for event in self.events])
+            self.assertEqual(emit_todos.await_count, 3 if planned and not display_failure else 0)
+            if planned and not display_failure:
+                rows = await Chats.get_chat_todos_by_id(metadata["chat_id"])
+                self.assertEqual([row["status"] for row in rows], ["completed", "completed"])
+            self.events.clear()
             self.assertEqual(self.app.state.sent, ["forecast marker 731"] if send and limit > 1 else [])
             self.assertEqual("limit reached" in public, send and limit == 1)
             self.assertEqual(owners[-1], self.router_llm)
@@ -337,6 +369,11 @@ class SequentialHandoffsTest(NativeRouteFixture):
                              [{"type": "embed", "content": "current"}])
 
     async def test_checkpoint_retains_previous_work_and_native_stop_blocks_late_approval(self):
+        for action, has_plan in (("approve", True), ("reject", True), ("approve", False)):
+            with self.subTest(action=action, has_plan=has_plan):
+                await self.check_second_stage_approval(action, has_plan)
+
+    async def check_second_stage_approval(self, action, has_plan):
         from copy import deepcopy
         from fastapi import HTTPException
         from starlette.requests import Request
@@ -348,38 +385,64 @@ class SequentialHandoffsTest(NativeRouteFixture):
         from lite_handoff_router.owui_adapter import OWUIAdapter
         from lite_handoff_router.routing_trace import checkpoint_calls
 
-        _, metadata = await self.parent("resume this turn")
+        body, metadata = await self.parent("resume this turn")
         state = self.request.scope["lite_handoff_router"]
         cid, mid = state["chat_id"], state["message_id"]
         saved = await Chats.get_message_by_id_and_message_id(cid, mid)
         state.update(user_message_id=saved["parentId"], active_agent=self.agent, generation=3)
         executor = {"kind": "agent", "agent_id": self.agent}
         calls = [{"id": key, "generation": gen, "executor": executor, "arguments": {}, "name": name}
-                 for key, gen, name in (("old", 2, "lookup"), ("pending", 3, "check"))]
+                 for key, gen, name in (("old", 2, "lookup"), ("pending", 3, "agent_lookup"))]
         state["audit"] = calls
-        state["stages"] = [{"stage": 1, "agent_id": self.agent, "objective": "lookup",
-                            "assignment": {"generation": 1, "call_id": "delegate", "receipt": {}}}]
+        state["stages"] = [
+            {"stage": 1, "agent_id": "source", "objective": "publish", "plan_step_id": "source",
+             "assignment": {"generation": 1, "call_id": "source-delegate", "receipt": {}},
+             "result": {"result": "PRIOR_STAGE_VALUE", "file_ids": [self.file_id]}},
+            {"stage": 2, "agent_id": self.agent, "objective": "lookup", "plan_step_id": "lookup",
+             "assignment": {"generation": 2, "call_id": "lookup-delegate", "receipt": {}}, "file_ids": []}]
         trace = state["routing_trace"]
+        plan = {"steps": [{"id": "source", "agent_id": "source", "action": "publish", "expected_result": "file"},
+                          {"id": "lookup", "agent_id": self.agent, "action": "lookup",
+                           "expected_result": "value"}], "next_step": "lookup"}
+        if has_plan:
+            state["handoff_plan"] = plan
+        else:
+            for stage in state["stages"]:
+                stage.pop("plan_step_id")
+        tid = self.app.state.MODELS[self.agent]["info"]["meta"]["toolIds"][0]
         trace.update(active_agent=self.agent, stages=state["stages"], limit=5,
-                     approval=checkpoint_calls(state, self.router_llm, {}))
+                     approval=checkpoint_calls(state, self.router_llm, {"agent_lookup": {"tool_id": tid}}))
         adapter = OWUIAdapter()
-        await adapter.save_routing_trace(state, self.user)
+        from lite_handoff_router.routing_trace import record_routing_event
+        await record_routing_event(adapter, state, self.user)
         items = [{"type": "function_call", "name": c["name"], "arguments": "{}", "call_id": c["id"],
                   "status": "requires_approval" if c["id"] == "pending" else "completed"} for c in calls]
         await Chats.upsert_message_to_chat_by_id_and_message_id(cid, mid, {"done": False, "output": items})
-        decision = await resolve_tool_call_output(cid, mid, ResolveToolCallForm(call_id="pending", action="approve"), self.user)
-        self.assertEqual(decision["resume"], "tools")
+        decision = await resolve_tool_call_output(cid, mid, ResolveToolCallForm(call_id="pending", action=action), self.user)
+        self.assertEqual(decision["resume"], "tools" if action == "approve" else "model")
         request = Request({**self.request.scope, "path": f"/api/v1/chats/{cid}/messages/{mid}/resolve"})
-        resumed = deepcopy({k: state[k] for k in ("chat_id", "message_id", "user_message_id", "registry", "router_id")})
-        resumed.update(source=[{"role": "user", "content": "resume"},
-                               {"role": "assistant", "tool_calls": [{"id": "old", "function": {
-                                   "name": "lookup", "arguments": "{}"}}]},
-                               {"role": "tool", "tool_call_id": "old", "content": "PRIOR_LOOKUP_VALUE"}],
-                       user_boundary=0)
-        metadata.update(assistant_message_id=mid, tool_approval_resume="tools")
+        resumed = deepcopy(state)
+        resumed.pop("handoff_plan", None)
+        resumed["stages"] = []
+        request.scope["lite_handoff_router"] = resumed
+        metadata.update(assistant_message_id=mid, tool_approval_resume=decision["resume"])
         await adapter.restore_approval(request, metadata, resumed, self.user)
         await adapter.check_resumed_turn(resumed)
-        self.assertIn("PRIOR_LOOKUP_VALUE", str(agent_projection(resumed, self.agent, {"lookup"}, set())))
+        self.assertEqual(resumed["handoff_plan"], plan if has_plan else None)
+        self.assertEqual(resumed["stages"][0]["result"]["file_ids"], [self.file_id])
+        self.assertEqual(resumed["max_handoffs_per_turn"] - len(resumed["stages"]), 3)
+        count = len(self.app.state.agent_contexts)
+        if decision["resume"] == "tools":
+            from lite_handoff_router.model_execution import prepare_model
+            draft, tools = await prepare_model(adapter, request, body, self.user, metadata.copy(),
+                                               resumed, self.router_llm, {}, target=self.agent)
+            self.assertEqual(resumed["approved_tools"]["agent_lookup"], tools["agent_lookup"]["tool_id"])
+            await tools["agent_lookup"]["callable"]()
+            self.assertIn("PRIOR_STAGE_VALUE", str(draft["messages"]))
+        self.assertEqual(len(self.app.state.agent_contexts) - count, int(action == "approve"))
+        with self.assertRaises(HTTPException) as repeat:
+            await resolve_tool_call_output(cid, mid, ResolveToolCallForm(call_id="pending", action="approve"), self.user)
+        self.assertEqual(repeat.exception.status_code, 409)
 
         stale_writer = deepcopy(resumed)
         await adapter.save_routing_trace(resumed, self.user)
@@ -404,3 +467,51 @@ class SequentialHandoffsTest(NativeRouteFixture):
             with self.assertRaisesRegex(ValueError, "остановлен"):
                 await CompletionContext.send(context)
             provider.assert_not_awaited()
+
+    async def test_checklists_preserve_sibling_branches_and_manual_items(self):
+        import asyncio
+        from copy import deepcopy
+        from open_webui.models.chats import Chats
+        from lite_handoff_router.owui_adapter import OWUIAdapter
+        from lite_handoff_router.plan_tool import handoff_plan_tool
+        from lite_handoff_router.routing_trace import record_routing_event
+
+        _, metadata = await self.parent("Forecast and deliver")
+        original = self.request.scope["lite_handoff_router"]
+        cid = original["chat_id"]
+        manual = {"id": "manual", "content": "Existing item", "status": "pending"}
+        await Chats.update_chat_todos_by_id(cid, [manual])
+        adapter = OWUIAdapter()
+        controls = []
+        for branch in ("left", "right"):
+            state = deepcopy(original)
+            mid = uuid4().hex
+            state.update(request_id=uuid4().hex, message_id=mid, generation=1)
+            state["routing_trace"]["request_id"] = state["request_id"]
+            state["routing_trace"].pop("revision", None)
+            await Chats.upsert_message_to_chat_by_id_and_message_id(cid, mid, {
+                "id": mid, "role": "assistant", "parentId": original["user_message_id"], "done": False})
+            await record_routing_event(adapter, state, self.user)
+            native = await adapter.builtins(self.request, self.app.state.MODELS[self.router], {
+                "__metadata__": {**metadata, "message_id": mid}, "__chat_id__": cid,
+                "__message_id__": mid, "__user__": self.user.model_dump()})
+            step = {"id": "s1", "agent_id": self.agent, "action": branch,
+                    "expected_result": branch, "status": "in_progress"}
+            args = {"steps": [step], "next_step": "s1"}
+            state["audit"] = [{"id": branch, "name": "write_todos", "arguments": args, "generation": 1,
+                               "executor": {"kind": "router"}}]
+            control = handoff_plan_tool(native["write_todos"], adapter, self.request, state, self.user)
+            controls.append((control["callable"], args, state))
+        results = await asyncio.gather(*(call(**args) for call, args, _ in controls))
+        self.assertEqual(results, ["Plan recorded."] * 2)
+        rows = await Chats.get_chat_todos_by_id(cid)
+        self.assertIn(manual, rows)
+        self.assertEqual(len(rows), 3)
+        for _, _, state in controls:
+            self.assertIn("lite-" + state["request_id"] + "/s1", [row["id"] for row in rows])
+            self.assertEqual(state["stages"], [])
+        call, args, state = controls[0]
+        await Chats.upsert_message_to_chat_by_id_and_message_id(cid, state["message_id"], {"done": True})
+        with self.assertRaisesRegex(ValueError, "устаревший"):
+            await call(**args)
+        self.assertEqual(await Chats.get_chat_todos_by_id(cid), rows)
